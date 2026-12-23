@@ -27,7 +27,7 @@ Prerequisites:
 To add macml to your package, run:
 
 ```sh
-blood pkg add github:pottekkat/macml-blood --branch main --path macml --caps Env,Fs,Process
+blood pkg add github:pottekkat/macml-blood@v0.1.0 --path macml --caps Env,Fs,Process
 ```
 
 macml reads environment variables, writes its helper to a cache folder and runs it, so it needs those three capabilities.
@@ -127,12 +127,12 @@ ffi: Ffi {}
 deps: [
     Dep {
         name: "macml"
-        source: .Git { url: "https://github.com/pottekkat/macml-blood", branch: "main", path: "macml" }
+        source: .Git { url: "https://github.com/pottekkat/macml-blood", tag: "v0.1.0", path: "macml" }
         caps: [.Env, .Fs, .Process]
     }
     Dep {
         name: "macml.fm"
-        source: .Git { url: "https://github.com/pottekkat/macml-blood", branch: "main", path: "fm" }
+        source: .Git { url: "https://github.com/pottekkat/macml-blood", tag: "v0.1.0", path: "fm" }
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         allow_ffi: true
     }
