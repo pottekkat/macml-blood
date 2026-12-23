@@ -50,7 +50,20 @@ Each framework has its own namespace:
 
 The functions need one service, `macml.Client`. Provide `macml.Client.Live` once, near the start of your program, and every call inside shares its helper process. In tests, you can provide a layer of your own instead. Every function fails with `macml.Error`, whose variants tell you whether to fix the input, install something or give up.
 
-The examples below run inside that `provide`. For the options and errors, run `blood map --sig macml` or read the sources linked above.
+For example, this is a whole `main.blood` for a package named `app`:
+
+```blood
+namespace app
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { macml.Error, std.sys.IoError } {
+    provide { macml.Client.Live(macml.Config.from_env()) } {
+        let page = macml.vision.recognize_text("receipt.jpg", macml.vision.TextOptions {})?
+        for line in page.lines { std.sys.Stdio.write_out("${line.text}\n")? }
+    }
+}
+```
+
+The examples below run inside that `provide`. For the options and errors, run `blood map --sig macml.vision`, or the same with another namespace, and `blood show macml.Error`. You can also read the sources linked above.
 
 ### macml.translate
 
@@ -136,6 +149,16 @@ In a workspace, `grants` go in `workspace.blood` instead. Your `main` also needs
 
 > [!NOTE]
 > `macml.fm` contains no C code. It needs `ffi` because Blood's own Unix socket service can't be used from an `http.Client` layer, so it connects through `std.os.Libc`.
+
+## Differences from macml for Go
+
+The calls, their defaults and the Swift helper's features are the same. These parts follow Blood instead:
+
+- **Lifetime.** `macml.Client.Live` starts the helper on the first call and stops it at the end of the `provide` block. There is no client to close, so there is no `ErrClosed`.
+- **Configuration.** `macml.Config.from_env()` reads the environment. `macml.Config {}` doesn't, so it needs a `cache_dir` or a `helper_path`.
+- **Cache.** The helper is extracted to `$XDG_CACHE_HOME/macml` or `~/.cache/macml`, not to `~/Library/Caches/macml`.
+- **Errors.** `macml.Error` has a variant for each kind of failure, instead of an error code to compare.
+- **Cancellation.** Calls take no context. They stop when their task scope is cancelled, for example by `with_timeout`.
 
 ## Examples
 
