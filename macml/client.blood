@@ -35,6 +35,9 @@ priv struct Waiter {
 priv enum Event {
     Answered { outcome: jsonrpc.Outcome },
     Failed { error: Error },
+
+    /// The helper that had the request is gone. `message` says why.
+    Lost { message: str },
     Drive,
 }
 
@@ -71,7 +74,7 @@ priv fn exchange(desk: std.sync.Mutex<Desk>, program: Program, method: str, para
     // Nobody is told more than one thing before it leaves the desk or drives.
     let inbox: std.sync.Channel<Event> = std.sync.Channel.new(1)
     defer inbox.release()
-    let (id, drives): (i64, bool) = desk.with({ mut d => d.enqueue(method, params, inbox)? })
+    let (id, drives): (i64, bool) = desk.with({ mut d => enqueue(mut d, method, params, inbox)? })
     if drives { return drive(desk, program, id, method)? }
     let event: Event = loop {
         match inbox.recv_timeout(CANCEL_CHECK_NS) {
@@ -89,17 +92,27 @@ priv fn exchange(desk: std.sync.Mutex<Desk>, program: Program, method: str, para
     match event {
         .Answered { outcome } => result_of(method, outcome)?,
         .Failed { error } => fail error.clone(),
+        .Lost { message } => fail .Helper { op: method.clone(), message: message.clone() },
         .Drive => drive(desk, program, id, method)?,
     }
 }
 
 /// Moves bytes for every waiting caller until the reply to request `id` is here.
 priv fn drive(desk: std.sync.Mutex<Desk>, program: Program, id: i64, method: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    let idle: Option<Conn> = desk.with({ mut d =>
-        try { .Some(d.idle.pop_linear()?) } catch { std.NotFound => .None }
+    loop {
+        let conn = connect(desk, program, id, method)?
+        if pump(desk, move conn, id, method)? is .Some(answer) { return answer }
+    }
+}
+
+/// The helper to drive, which is started if there is none.
+priv fn connect(desk: std.sync.Mutex<Desk>, program: Program, id: i64, method: str) -> Conn needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let (idle, owes): (Option<Conn>, bool) = desk.with({ mut d =>
+        let idle: Option<Conn> = try { .Some(d.idle.pop_linear()?) } catch { std.NotFound => .None }
+        (move idle, d.has_sent())
     })
-    let opened = try running(move idle, program)
-    let conn = match move opened {
+    let opened = try running(move idle, owes, program)
+    match move opened {
         .Ok(conn) => conn,
         .Err(e) => {
             if e is .Cancelled { .. } {
@@ -113,9 +126,19 @@ priv fn drive(desk: std.sync.Mutex<Desk>, program: Program, id: i64, method: str
             fail e
         },
     }
+}
+
+/// Moves bytes over `conn` until the reply to request `id` is here. It answers `.None` if the
+/// helper was gone before it got that request, so another one can have it.
+priv fn pump(desk: std.sync.Mutex<Desk>, move conn: Conn, id: i64, method: str) -> Option<str> needs { std.sys.Process } fails { Error } {
+    // A helper can exit while nobody drives. What it answered before that is still read, but it
+    // gets no new requests.
+    let alive = conn.is_alive()
     loop {
-        desk.with({ mut d => d.send_outbox(mut conn) })
-        match conn.poll() {
+        if alive { desk.with({ mut d => send_outbox(mut d, mut conn) }) }
+        let polled = conn.poll()
+        if !alive && polled is .Quiet && !std.tasks.scope_cancelled() { polled = .Broken { reason: .None } }
+        match polled {
             .Quiet => {
                 if std.tasks.scope_cancelled() {
                     desk.with({ mut d => d.withdraw(id) })
@@ -128,30 +151,30 @@ priv fn drive(desk: std.sync.Mutex<Desk>, program: Program, id: i64, method: str
                 if answered == id {
                     desk.with({ mut d => d.drop_waiter(id) })
                     hand_over(desk, move conn)
-                    return result_of(method, reply.outcome)?
+                    return .Some(result_of(method, reply.outcome)?)
                 }
                 desk.with({ mut d => d.answer(answered, reply.outcome) })
                 continue
             },
             .Broken { reason } => {
-                let error: Error = .Helper { op: method.clone(), message: conn.finish(reason) }
-                desk.with({ mut d =>
-                    d.fail_sent(error)
-                    d.pass_on()
+                let message = conn.finish(reason)
+                let still_waits: bool = desk.with({ mut d =>
+                    d.fail_sent(message)
+                    let still_waits = d.is_waiting(id)
+                    if !still_waits { d.pass_on() }
+                    still_waits
                 })
-                fail error
+                if still_waits { return .None }
+                fail .Helper { op: method.clone(), message }
             },
         }
     }
 }
 
-/// `idle` if it still runs, otherwise a new helper.
-priv fn running(move idle: Option<Conn>, program: Program) -> Conn needs { std.sys.Fs, std.sys.Process } fails { Error } {
+/// `idle` if it still runs or owes replies, otherwise a new helper.
+priv fn running(move idle: Option<Conn>, owes: bool, program: Program) -> Conn needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if move idle is .Some(conn) {
-        if conn.is_alive() {
-            conn.trim_stderr()
-            return conn
-        }
+        if owes || conn.is_alive() { return conn }
         conn.abort()
     }
     Conn.open(program.prepare()?)?
@@ -171,7 +194,7 @@ priv fn hand_over(desk: std.sync.Mutex<Desk>, move conn: Conn) needs { std.sys.P
 }
 
 /// Queues a request. The second result is whether the caller has to drive.
-priv fn Desk.enqueue(mut d: Desk, method: str, params: str, inbox: std.sync.Channel<Event>) -> (i64, bool) fails { Error } {
+priv fn enqueue(mut d: Desk, method: str, params: str, inbox: std.sync.Channel<Event>) -> (i64, bool) fails { Error } {
     let id = d.next_id
     push_request(mut d.outbox, id, method, params)?
     d.next_id = id + 1
@@ -182,7 +205,7 @@ priv fn Desk.enqueue(mut d: Desk, method: str, params: str, inbox: std.sync.Chan
 }
 
 /// Moves the queued messages to the helper's connection.
-priv fn Desk.send_outbox(mut d: Desk, mut conn: Conn) {
+priv fn send_outbox(mut d: Desk, mut conn: Conn) {
     if d.outbox.is_empty() { return }
     conn.queue(d.outbox.view_of())
     d.outbox.clear()
@@ -206,6 +229,23 @@ priv fn Desk.drop_waiter(mut d: Desk, id: i64) -> bool {
     }
 }
 
+priv fn Desk.is_waiting(d: Desk, id: i64) -> bool {
+    loop (i: u64 = 0) {
+        if i == d.waiters.len_linear() { return false }
+        if d.waiters[i].id == id { return true }
+        continue(i + 1)
+    }
+}
+
+/// Whether the helper has a request that somebody still waits for.
+priv fn Desk.has_sent(d: Desk) -> bool {
+    loop (i: u64 = 0) {
+        if i == d.waiters.len_linear() { return false }
+        if d.waiters[i].sent { return true }
+        continue(i + 1)
+    }
+}
+
 /// Tells the caller of request `id` its outcome. A cancelled request may still be answered, and
 /// nobody waits for that.
 priv fn Desk.answer(mut d: Desk, id: i64, outcome: jsonrpc.Outcome) {
@@ -225,10 +265,10 @@ priv fn Desk.take_waiter(mut d: Desk, id: i64) -> Option<Waiter> {
 }
 
 /// Fails the requests that were lost with the helper. The others go to the next one.
-priv fn Desk.fail_sent(mut d: Desk, error: Error) {
+priv fn Desk.fail_sent(mut d: Desk, message: str) {
     let waiting = std.mem.replace(mut d.waiters, Vec.new_linear())
     for w in move waiting {
-        if w.sent { w.tell(.Failed { error: error.clone() }) } else { d.waiters.push_linear(move w) }
+        if w.sent { w.tell(.Lost { message: message.clone() }) } else { d.waiters.push_linear(move w) }
     }
 }
 
@@ -252,7 +292,7 @@ priv fn Desk.pass_on(mut d: Desk) {
     if !d.idle.is_empty_linear() {
         d.idle[0].queue(d.outbox.view_of())
         d.outbox.clear()
-        let _ = d.idle[0].flush()
+        d.idle[0].drain()
     }
 }
 

@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # On Linux the tests use stand-ins for the helper. The macOS job also starts
-  # the real one. Tests tagged live need models that hosted runners don't have,
+  # On Linux the tests use stand-ins for the helper. On macOS they also start
+  # the embedded one. Tests tagged live need models that hosted runners don't have,
   # so run `make check` on a Mac before pushing.
   test:
     strategy:

@@ -1,7 +1,7 @@
 namespace macml.fm
 
 /// The longest path a Unix socket can have on macOS.
-const MAX_SOCKET_PATH: u64 = 103
+priv const MAX_SOCKET_PATH: u64 = 103
 
 /// Where the server listens: a socket in a folder that only this user can open.
 struct Socket {
@@ -28,8 +28,10 @@ fn Socket.make(temp_dir: str) -> Socket needs { std.sys.Fs } fails { macml.Error
     fail .Helper { op: SERVE, message: "no folder has a short enough path for a socket" }
 }
 
-/// The helper also removes the folder when it stops, so it may be gone already.
-fn remove_folder(move socket: Socket) needs { std.sys.Fs } {
+/// Removes the folder. The helper watches it, and stops the server once it is gone. That also
+/// works when this scope is cancelled, where a call to the helper would not. The helper removes
+/// the folder itself when it stops, so it may be gone already.
+priv fn remove_folder(move socket: Socket) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(socket.folder)
 }
 
@@ -78,7 +80,7 @@ priv fn path_of(url: str) -> str {
 }
 
 /// `body` with `"stream": false`, if it is a JSON object whose `stream` is missing or null.
-fn stream_default(body: str) -> Option<str> {
+priv fn stream_default(body: str) -> Option<str> {
     let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
     let .Object { keys, values } = parsed else { return .None }
     let out = std.json.object()

@@ -66,6 +66,30 @@ test "extract_helper replaces a helper that was changed" {
     }
 }
 
+test "extract_helper refuses a folder that others can change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let elsewhere = dir.join("elsewhere")?
+        let _ = extract_helper(elsewhere)?
+
+        let linked = dir.join("linked")?
+        std.sys.Fs.make_dir_all(linked)?
+        std.sys.Fs.symlink(helper_dir(elsewhere), helper_dir(linked))?
+        let refused = try { let _ = extract_helper(linked)?; false } catch { UnsafeFolder { .. } => true, e => fail e }
+        assert refused
+
+        let open = dir.join("open")?
+        std.sys.Fs.make_dir_all(open)?
+        let mkdir = std.sys.command("/bin/mkdir")
+        mkdir.args = ["-m", "777", helper_dir(open)]
+        let _ = std.sys.Process.run(mkdir)?
+        let failure = try Program.Embedded { cache_dir: open.clone() }.prepare()
+        assert failure is .Err(e) && "$e".ends_with("must be a folder that only its owner can write to")
+        assert names_in(helper_dir(open))?.is_empty()
+    }
+}
+
 test "helpers are extracted at the same time" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?

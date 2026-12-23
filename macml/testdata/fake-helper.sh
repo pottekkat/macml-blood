@@ -41,6 +41,16 @@ while IFS= read -r line; do
         done
         exit 1
         ;;
+    # Answers and then exits.
+    last-words)
+        result "$id" '"bye"'
+        exit 0
+        ;;
+    # Writes more to standard error than std keeps (std.sys.MAX_CAPTURE_BYTES) before it answers.
+    chatter)
+        dd if=/dev/zero bs=1000000 count=140 >&2 2>/dev/null
+        result "$id" '"done"'
+        ;;
     garbage) echo 'not json' ;;
     no-result) printf '{"jsonrpc":"2.0","id":%s}\n' "$id" ;;
     noise)

@@ -1,7 +1,7 @@
 namespace macml
 
 /// The `op` of errors from starting the helper.
-const START: str = "start"
+priv const START: str = "start"
 
 /// The longest an extracted helper can be. It only guards the decompressor.
 priv const MAX_HELPER_LEN: u64 = 64 * 1024 * 1024
@@ -9,6 +9,7 @@ priv const MAX_HELPER_LEN: u64 = 64 * 1024 * 1024
 priv const DIR_MODE: u32 = 0o700
 priv const HELPER_MODE: u32 = 0o500
 priv const OWNER_EXEC: u16 = 0o100
+priv const OTHERS_WRITE: u16 = 0o022
 
 /// The helper that a [[Client.Live]] layer runs.
 enum Program {
@@ -47,20 +48,28 @@ fn Program.prepare(p: Program) -> str needs { std.sys.Fs } fails { Error } {
             let e = std.sys.IoError { path, kind }
             fail .Helper { op: START, message: "extract helper: $e" }
         },
+        UnsafeFolder { path } => fail .Helper {
+            op: START,
+            message: "extract helper: $path must be a folder that only its owner can write to",
+        },
         e => fail .Helper { op: START, message: "decompress helper: $e" },
     }
 }
 
+/// The helper's folder can't be used, because others could replace what is in it.
+priv struct UnsafeFolder { path: str }
+
 /// Makes sure the embedded helper is in `cache_dir` and returns its path. Each version of the
 /// helper has its own folder, named after its hash.
-fn extract_helper(cache_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+priv fn extract_helper(cache_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error, UnsafeFolder } {
     let dir = "$cache_dir/${HELPER_SHA256[0..16]}"
     let path = "$dir/macml-helper"
-    if is_intact(path) { return path }
+    if is_private_dir(dir) && is_intact(path) { return path }
 
     if std.path.parent_view(cache_dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
     make_private_dir(cache_dir)?
     make_private_dir(dir)?
+    if !is_private_dir(dir) { fail UnsafeFolder { path: dir } }
     let bytes = std.compress.zstd.decompress(HELPER_ZST, MAX_HELPER_LEN)?
 
     // Written under another name and renamed, so no other process can run half a helper.
@@ -75,6 +84,16 @@ fn extract_helper(cache_dir: str) -> str needs { std.sys.Fs } fails { std.sys.Io
 priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let made = try std.sys.Fs.create_dir_mode(path, DIR_MODE)
     if made is .Err(e) && !(e.kind is .Exists) { fail e }
+}
+
+/// Whether `path` is a folder, not a link to one, that no other user can write to.
+priv fn is_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        stat.kind is .Dir && stat.mode & OTHERS_WRITE == 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn write_helper(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {

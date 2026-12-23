@@ -1,16 +1,18 @@
 namespace macml.fm
 
 /// The responses whose bodies are still open.
-struct Streams {
+priv struct Streams {
     priv cap: http.BodyMintCap,
     priv next_slot: u32 = 0,
     priv open: Vec<Stream>,
 }
 
-/// One response. `rest` is what was received but not asked for yet.
+/// One response. `rest` is what was received but not asked for yet, and `deadline` is when the
+/// whole request has to be over.
 priv linear struct Stream {
     priv slot: u32,
     priv http: http.HttpStream,
+    priv deadline: Option<u64>,
     priv rest: Vec<u8> = [],
 }
 
@@ -20,7 +22,7 @@ priv const GENERATION: u32 = 1
 
 fn Streams.new() -> Streams { Streams { cap: http.next_client_issuer(), open: Vec.new_linear() } }
 
-fn close_streams(move streams: std.sync.Mutex<Streams>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_streams(move streams: std.sync.Mutex<Streams>) needs { std.sys.Net, std.sys.Poll } {
     let Streams { open, .. } = std.sync.Mutex.into_inner(move streams)
     for s in move open { s.close() }
 }
@@ -30,9 +32,15 @@ priv fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
     provide { http.TlsNone } { stream.close() }
 }
 
-fn open_stream(streams: std.sync.Mutex<Streams>, socket: Socket, req: http.ClientRequest) -> http.OpenedResponse
+priv fn open_stream(streams: std.sync.Mutex<Streams>, socket: Socket, req: http.ClientRequest) -> http.OpenedResponse
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
     fails { http.ClientError } {
+    let total_ms = req.timeout.total_ms
+    let deadline: Option<u64> = if total_ms == 0 {
+        .None
+    } else {
+        .Some(std.sys.Clock.now().saturating_add(total_ms.saturating_mul(1_000_000)))
+    }
     let stream = socket.send(req, .None)?
     let (status, headers) = (stream.status(), stream.headers())
     let (cap, slot): (http.BodyMintCap, u32) = streams.with({ mut all =>
@@ -40,12 +48,12 @@ fn open_stream(streams: std.sync.Mutex<Streams>, socket: Socket, req: http.Clien
         all.next_slot = slot + 1
         (all.cap, slot)
     })
-    put_back(streams, Stream { slot, http: move stream })
+    put_back(streams, Stream { slot, http: move stream, deadline })
     http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, GENERATION))
 }
 
 /// Reads outside the lock, so a slow answer doesn't hold up the others.
-fn read_stream(streams: std.sync.Mutex<Streams>, handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk
+priv fn read_stream(streams: std.sync.Mutex<Streams>, handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
     fails { http.ClientError } {
     let cap = streams.with({ mut all => all.cap })
@@ -59,7 +67,7 @@ fn read_stream(streams: std.sync.Mutex<Streams>, handle: http.BodyHandle, max_by
     }
 }
 
-fn close_stream(streams: std.sync.Mutex<Streams>, move handle: http.BodyHandle)
+priv fn close_stream(streams: std.sync.Mutex<Streams>, move handle: http.BodyHandle)
     needs { std.sys.Net, std.sys.Poll }
     fails { http.ClientError } {
     let cap = streams.with({ mut all => all.cap })
@@ -70,6 +78,9 @@ fn close_stream(streams: std.sync.Mutex<Streams>, move handle: http.BodyHandle)
 priv fn Stream.next(mut s: Stream, max_bytes: u64) -> http.ClientBodyChunk
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
     fails { http.ClientError } {
+    // HttpStream checks these too, but it isn't asked while there is something left.
+    if std.tasks.scope_cancelled() { fail s.failure(.Cancelled) }
+    if s.deadline is .Some(at) && std.sys.Clock.now() >= at { fail s.failure(.Timeout { phase: .Total }) }
     if s.rest.is_empty() && max_bytes > 0 {
         provide { http.TlsNone } { s.rest = s.http.next_chunk()? ?? [] }
     }
@@ -80,6 +91,10 @@ priv fn Stream.next(mut s: Stream, max_bytes: u64) -> http.ClientBodyChunk
     rest.push_bytes(s.rest.view_of()[n..s.rest.len()])
     s.rest = rest
     http.ClientBodyChunk { data, done: s.rest.is_empty() && s.http.is_done() }
+}
+
+priv fn Stream.failure(s: Stream, move kind: http.RequestError) -> http.ClientError {
+    .Request { method: s.http.method(), url: s.http.url(), kind }
 }
 
 priv fn put_back(streams: std.sync.Mutex<Streams>, move stream: Stream) needs { std.sys.Net, std.sys.Poll } {
@@ -113,7 +128,7 @@ priv fn wrong_handle() -> http.ClientError {
 }
 
 /// Sends `req` and reads the whole answer, of at most `max_body_bytes`.
-fn execute(socket: Socket, req: http.ClientRequest, max_body_bytes: u64) -> http.ClientResponse
+priv fn execute(socket: Socket, req: http.ClientRequest, max_body_bytes: u64) -> http.ClientResponse
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
     fails { http.ClientError } {
     let stream = socket.send(req, .Some(max_body_bytes))?
@@ -129,7 +144,7 @@ fn execute(socket: Socket, req: http.ClientRequest, max_body_bytes: u64) -> http
     }
 }
 
-fn execute_in_turn(socket: Socket, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>>
+priv fn execute_in_turn(socket: Socket, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>>
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
     let room = http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES

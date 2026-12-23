@@ -32,7 +32,7 @@ pub const BASE_URL: str = "http://fm/v1"
 
 priv const HEALTH_URL: str = "http://fm/health"
 
-const SERVE: str = "fm.serve"
+priv const SERVE: str = "fm.serve"
 
 /// How often, and how many times, a starting server is asked whether it is ready.
 priv const READY_CHECK_MS: i64 = 20
@@ -67,8 +67,7 @@ priv struct ModelStatus {
 ///
 /// The server's socket is made in a new private folder in `temp_dir`, which is usually
 /// [[std.sys.temp_dir]]. If that makes its path too long for a socket, the folder is made in `/tmp`
-/// instead. The folder is removed at the end of the `provide` block. The server itself belongs to
-/// `macml.Client`, and stops when that does.
+/// instead. At the end of the `provide` block the folder is removed, which also stops the server.
 ///
 /// It fails with `macml.Error.Unavailable` if this Mac has no `fm` command, which needs macOS 27,
 /// or if the on-device model is not available, for example because Apple Intelligence is turned
@@ -147,7 +146,7 @@ priv fn health(socket: Socket) -> Vec<Model> needs { std.os.Libc, std.sys.Clock,
     models_of(answer.json<Health>()?)
 }
 
-fn require_system_model(found: [Model]) fails { macml.Error } {
+priv fn require_system_model(found: [Model]) fails { macml.Error } {
     for m in found {
         if m.name != "system" { continue }
         if m.available { return }

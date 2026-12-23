@@ -4,7 +4,7 @@ namespace macml
 priv const PROTOCOL_VERSION: i64 = 1
 
 /// The longest message either side may send.
-const MAX_MESSAGE_LEN: u64 = 64 * 1024 * 1024
+priv const MAX_MESSAGE_LEN: u64 = 64 * 1024 * 1024
 
 /// How long the helper gets to exit once its input is closed.
 priv const EXIT_GRACE_NS: u64 = 2_000_000_000
@@ -15,8 +15,15 @@ priv const READ_WAIT_NS: u64 = 5_000_000
 /// How long a read waits while the helper's input pipe is full.
 priv const FULL_PIPE_WAIT_NS: u64 = 100_000
 
+/// How often [[Conn.drain]] tries to write. It adds up to a few tenths of a second.
+priv const DRAIN_TRIES: u64 = 500_000
+
 /// How much of the end of the helper's standard error is kept to explain an exit.
 priv const STDERR_TAIL_LEN: u64 = 4 * 1024
+
+/// How many reads of standard error follow each other, so that a helper that never stops writing
+/// to it can't hold up a call. A few empty a full pipe.
+priv const STDERR_READS: u64 = 100
 
 /// `EBADARCH` on macOS. The helper only runs on Apple silicon.
 priv const BAD_CPU_TYPE: i32 = 86
@@ -38,7 +45,7 @@ struct Conn {
 }
 
 /// What one step of [[Conn.poll]] saw.
-enum Polled {
+priv enum Polled {
     Reply { reply: jsonrpc.Response },
 
     /// Nothing for now, or the task scope was cancelled.
@@ -120,6 +127,7 @@ fn Conn.queue(mut c: Conn, messages: [u8]) {
 /// Writes what the pipe takes, then waits a short while for a reply.
 fn Conn.poll(mut c: Conn) -> Polled {
     if c.next_line() is .Some(polled) { return polled }
+    c.trim_stderr()
     let wait: u64 = match c.flush() {
         .Drained => READ_WAIT_NS,
         .Full => FULL_PIPE_WAIT_NS,
@@ -154,6 +162,15 @@ fn Conn.flush(mut c: Conn) -> Flushed {
     c.tx.clear()
     c.written = 0
     .Drained
+}
+
+/// Writes queued messages, and gives up on a helper that doesn't read for a while. This runs in
+/// scopes that are already cancelled, where nothing can wait, so it tries again and again. A
+/// helper that reads needs a moment at most.
+fn Conn.drain(mut c: Conn) {
+    for _ in 0..DRAIN_TRIES {
+        if !(c.flush() is .Full) { break }
+    }
 }
 
 /// Takes the next complete line out of the bytes already read.
@@ -218,17 +235,18 @@ fn Conn.abort(move c: Conn) needs { std.sys.Process } {
     child.abort()
 }
 
-/// Reads what the helper has written to standard error and keeps the end of it.
+/// Reads what the helper has written to standard error and keeps the end of it. Every
+/// [[Conn.poll]] does this, because std fails a read once it holds too much that wasn't read.
 fn Conn.trim_stderr(mut c: Conn) {
-    loop {
-        let n = c.child.read_stderr_within(mut c.stderr, 0) ?? 0
-        if n == 0 { break }
+    for _ in 0..STDERR_READS {
+        if (c.child.read_stderr_within(mut c.stderr, 0) ?? 0) == 0 { break }
+        if c.stderr.len() > STDERR_TAIL_LEN { c.stderr.consume(c.stderr.len() - STDERR_TAIL_LEN) }
     }
-    if c.stderr.len() > STDERR_TAIL_LEN { c.stderr.consume(c.stderr.len() - STDERR_TAIL_LEN) }
 }
 
-/// Appends a request line to `out`.
-fn push_request(mut out: std.bytes.Bytes, id: i64, method: str, params: str) fails { Error } {
+/// Appends a request line to `out`. The line breaks of formatted `params` become spaces, because a
+/// line break ends the message. In JSON they can only be between tokens: a string escapes them.
+priv fn push_request(mut out: std.bytes.Bytes, id: i64, method: str, params: str) fails { Error } {
     let start = out.len()
     try {
         jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id), method, .Some(params.clone()), mut out)?
@@ -239,6 +257,12 @@ fn push_request(mut out: std.bytes.Bytes, id: i64, method: str, params: str) fai
         out.truncate(start)
         fail .InvalidInput { op: method.clone(), message: "request is larger than 64 MiB" }
     }
+    loop (from: u64 = start) {
+        let at = std.bytes.find_byte(out.view_of(), from, out.len(), '\n')
+        if at == out.len() { break }
+        out.set(at, ' ')
+        continue(at + 1)
+    }
     out.push_byte('\n')
 }
 
@@ -246,7 +270,7 @@ fn push_request(mut out: std.bytes.Bytes, id: i64, method: str, params: str) fai
 priv struct CancelParams { id: i64 }
 
 /// Appends a line that asks the helper to stop working on request `id`.
-fn push_cancel(mut out: std.bytes.Bytes, id: i64) {
+priv fn push_cancel(mut out: std.bytes.Bytes, id: i64) {
     let start = out.len()
     try {
         jsonrpc.encode_notification_typed_into("$$/cancelRequest", CancelParams { id }, mut out)?
@@ -258,7 +282,7 @@ fn push_cancel(mut out: std.bytes.Bytes, id: i64) {
 }
 
 /// The result in `outcome`, or the error it stands for.
-fn result_of(op: str, outcome: jsonrpc.Outcome) -> str fails { Error } {
+priv fn result_of(op: str, outcome: jsonrpc.Outcome) -> str fails { Error } {
     match outcome {
         .Result { raw } => raw.clone(),
         .Error { error } => fail error_of(op, error),
@@ -268,7 +292,7 @@ fn result_of(op: str, outcome: jsonrpc.Outcome) -> str fails { Error } {
 @derive(std.Json)
 priv struct NativeError { domain: str, code: i64 }
 
-fn error_of(method: str, error: jsonrpc.RpcError) -> Error {
+priv fn error_of(method: str, error: jsonrpc.RpcError) -> Error {
     let op = method.clone()
     let message = error.message.clone()
     match error.code {

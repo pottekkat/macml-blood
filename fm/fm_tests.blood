@@ -133,6 +133,68 @@ test "two servers run side by side" {
     }
 }
 
+/// How many processes have `text` in their command line.
+fn count_processes(text: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axww", "-o", "command="]
+    let found = std.sys.Process.run(cmd)?.stdout
+    let matching: Vec<str> = [line.clone() for line in found.split("\n") if line.contains(text)]
+    matching.len()
+}
+
+/// Waits a while for the server with its socket in `base` to stop.
+fn stops(base: str) -> bool needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    loop (tries: u64 = 0) {
+        if count_processes(base)? == 0 { return true }
+        if tries == 100 { return false }
+        std.time.sleep(std.time.millis(50))
+        continue(tries + 1)
+    }
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "the end of Serve stops its server and no other" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !is_ready()? { return }
+        let dir = short_dir()?
+        defer dir.close()?
+        let (outer, inner, cut) = (dir.join("outer")?, dir.join("inner")?, dir.join("cut")?)
+        for base in [outer.clone(), inner.clone(), cut.clone()] { std.sys.Fs.make_dir_all(base)? }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(outer) } {
+                provide { Serve(inner) } {
+                    assert count_processes(outer)? == 1
+                    assert count_processes(inner)? == 1
+                }
+                assert stops(inner)?
+                assert count_processes(outer)? == 1
+                assert !models()?.is_empty()
+
+                // A layer whose scope is cancelled can't call the helper any more.
+                let was_cut = try {
+                    with_timeout(std.time.millis(1_500)) { serve_for_long(cut) }
+                    false
+                } catch {
+                    std.tasks.Timeout { .. } => true,
+                }
+                assert was_cut
+                assert stops(cut)?
+                assert std.sys.Fs.list(cut)?.is_empty()
+            }
+            assert stops(outer)?
+        }
+    }
+}
+
+fn serve_for_long(base: str) needs { std.os.Libc, macml.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let _ = try {
+        provide { Serve(base) } {
+            while !std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(20)) }
+        }
+    }
+}
+
 test "models tells why one is not available" {
     provide { std.os.Libc, std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -261,6 +323,65 @@ test "a body arrives whole in small reads" {
                 let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
                 defer body.close()?
                 assert read_all(mut body, 1000)? == "0123456789".repeat(50_000)
+            }
+        }
+    }
+}
+
+test "what is left of a body obeys the total time and cancellation" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let req = http.ClientRequest.get("${BASE_URL}/big").with_timeout(http.ClientTimeout { total_ms: 1_000 })
+                let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+                defer body.close()?
+                assert http.Client.read_body(mut body, 1)?.data.len() == 1
+                std.time.sleep(std.time.millis(1_100))
+                assert (try http.Client.read_body(mut body, 1)) is .Err(.Request { kind: .Timeout { phase: .Total }, .. })
+
+                let seen: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+                let was_cut = try {
+                    with_timeout(std.time.millis(300)) { read_when_cancelled(seen) }
+                    false
+                } catch {
+                    std.tasks.Timeout { .. } => true,
+                }
+                assert was_cut
+                assert std.sync.Mutex.into_inner(move seen)
+            }
+        }
+    }
+}
+
+/// Notes in `seen` whether a read of what is left fails once the scope is cancelled.
+fn read_when_cancelled(seen: std.sync.Mutex<bool>) needs { http.Client, std.sys.Clock } {
+    let req = http.ClientRequest.get("${BASE_URL}/big").with_timeout(http.ClientTimeout.streaming())
+    let opened = try http.Client.open(req)
+    if move opened is .Ok(opened) {
+        let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+        let first = try http.Client.read_body(mut body, 1)
+        while !std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(10)) }
+        let next = try http.Client.read_body(mut body, 1)
+        let refused = first is .Ok(_) && next is .Err(.Request { kind: .Cancelled, .. })
+        seen.with({ mut s => s = refused })
+        let _ = try body.close()
+    }
+}
+
+test "a response of another Serve is refused" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get("${BASE_URL}/big"))?)
+                defer body.close()?
+                provide { Serve(std.sys.temp_dir()) } {
+                    assert (try http.Client.read_body(mut body, 1)) is .Err(_)
+                }
+                assert http.Client.read_body(mut body, 1)?.data.len() == 1
             }
         }
     }

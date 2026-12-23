@@ -45,6 +45,16 @@ test "a call answers the raw result" {
     }
 }
 
+test "formatted JSON params are one message" {
+    provide { std.sys.Host } {
+        provide { Client.Live(fake_config()?) } {
+            assert Client.call("echo", "{\n  \"a\": \"one\\ntwo\",\r\n  \"b\": 2\n}")? == "{   \"a\": \"one\\ntwo\",\r   \"b\": 2 }"
+            assert (try Client.call("echo", "{\n")) is .Err(.InvalidInput { .. })
+            assert Client.call("echo", "[1]")? == "[1]"
+        }
+    }
+}
+
 test "a long message arrives whole" {
     provide { std.sys.Host } {
         provide { Client.Live(fake_config()?) } {
@@ -117,6 +127,115 @@ test "a crash fails every call in progress" {
                 }
             }
             assert Client.call("echo", "[1]")? == "[1]"
+        }
+    }
+}
+
+/// What a caller gets that takes over a helper which was sent `method` and has exited since.
+fn take_over(method: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let program = Program.choose(fake_config()?)
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk { waiters: Vec.new_linear(), idle: Vec.new_linear() })
+    defer desk_close(move desk)
+    let inbox: std.sync.Channel<Event> = std.sync.Channel.new(1)
+    defer inbox.release()
+    let (id, _): (i64, bool) = desk.with({ mut d => enqueue(mut d, method, "{}", inbox)? })
+    let conn = Conn.open(program.prepare()?)?
+    desk.with({ mut d => send_outbox(mut d, mut conn) })
+    let _ = conn.flush()
+    std.time.sleep(std.time.millis(300))
+    let gone = !conn.is_alive()
+    hand_over(desk, move conn)
+    if !gone { return "the helper still runs" }
+    try { drive(desk, program, id, method)? } catch { e => "$e" }
+}
+
+test "answers from before the helper exited still arrive" {
+    provide { std.sys.Host } { assert take_over("last-words")? == "\"bye\"" }
+}
+
+test "a helper that exits while nobody drives fails the calls it had" {
+    provide { std.sys.Host } {
+        assert take_over("crash")? == "macml: crash: helper exited with status 3: fatal error: boom"
+    }
+}
+
+test "every call ends when the helper keeps crashing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Client.Live(fake_config()?) } {
+            let numbers: Vec<u64> = [n for n in 0..200]
+            let ends = std.tasks.par_map(numbers, { n =>
+                let method = if n % 10 == 0 { "crash" } else if n % 10 == 5 { "last-words" } else { "echo" }
+                let end = failure_of(method)
+                end == "answered {}" || end == "answered \"bye\"" || end.starts_with("macml: $method: helper exited with status ")
+            })
+            assert ends.all({ ok => ok })
+            // The last helper may have answered and not exited yet.
+            std.time.sleep(std.time.millis(500))
+            assert Client.call("echo", "[1]")? == "[1]"
+        }
+    }
+}
+
+test "a helper can write a lot to standard error during a call" {
+    provide { std.sys.Host } {
+        provide { Client.Live(fake_config()?) } { assert Client.call("chatter", "{}")? == "\"done\"" }
+    }
+}
+
+test "the last cancellation reaches a helper that was not reading" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let (log, go) = (dir.join("cancelled")?, dir.join("go")?)
+        let script = "#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin.buffer:
+    request = json.loads(line)
+    if request['method'] == 'initialize':
+        print(json.dumps({'jsonrpc': '2.0', 'id': 0, 'result': {'protocolVersion': 1}}), flush=True)
+        while not os.path.exists('$go'):
+            time.sleep(0.001)
+    elif request['method'] == '$$/cancelRequest':
+        open('$log', 'w').close()
+"
+        let path = write_program(dir.path(), std.bytes.of_str(script))?
+        provide { Client.Live(Config { helper_path: .Some(path) }) } {
+            let huge = "[\"${"x".repeat(1_000_000)}\"]"
+            let cut_off = try {
+                // The helper reads again once the caller of `wait` is cancelled.
+                let _ = with_timeout(std.time.millis(1_000)) {
+                    std.tasks.par_map([true, false], { calls =>
+                        if calls { let _ = failure_of_wait(huge) } else { write_when_cancelled(go) }
+                    })
+                }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true,
+            }
+            assert cut_off
+            for _ in 0..250 {
+                if std.sys.Fs.exists(log)? { break }
+                std.time.sleep(std.time.millis(20))
+            }
+            assert std.sys.Fs.exists(log)?
+        }
+    }
+}
+
+fn failure_of_wait(params: str) -> str needs { Client } { Client.call("wait", params) ?? "failed" }
+
+fn write_when_cancelled(path: str) needs { std.sys.Clock, std.sys.Fs } {
+    while !std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(1)) }
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(""))
+}
+
+test "the embedded helper starts" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { Client.Live(Config { cache_dir: .Some(dir.path()) }) } {
+            assert failure_of("nonsense") == "macml: nonsense: unknown method nonsense"
         }
     }
 }
