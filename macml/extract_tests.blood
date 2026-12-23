@@ -80,6 +80,8 @@ test "helpers are extracted at the same time" {
 }
 
 test "a relative cache folder is made absolute" {
+    // Other systems have no helper to extract.
+    if std.os.target() != .MacOs { return }
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
