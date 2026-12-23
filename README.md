@@ -139,11 +139,12 @@ In a workspace, `grants` go in `workspace.blood` instead. Your `main` also needs
 
 ## Examples
 
-The [`examples/`](examples) folder has small commands. To try them, clone the repository:
+The [`examples/`](examples) folder has small commands. To try them, clone the repository and fetch its dependencies:
 
 ```sh
 git clone https://github.com/pottekkat/macml-blood
 cd macml-blood
+blood pkg fetch
 ```
 
 `ocr` prints the text in images:
