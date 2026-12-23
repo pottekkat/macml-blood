@@ -1,0 +1,111 @@
+namespace macml
+
+fn permissions(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777
+}
+
+/// The folder of the embedded helper in `cache_dir`.
+fn helper_dir(cache_dir: str) -> str { "$cache_dir/${HELPER_SHA256[0..16]}" }
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+}
+
+test "extract_helper writes a private, executable helper" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let cache = dir.join("a/b/macml")?
+        let path = extract_helper(cache)?
+        assert path == "${helper_dir(cache)}/macml-helper"
+        assert permissions(path)? == 0o500
+        assert permissions(cache)? == 0o700
+        assert permissions(helper_dir(cache))? == 0o700
+        assert std.sys.Fs.read(path)? == std.sys.Fs.read("helper/macml-helper")?
+        assert names_in(helper_dir(cache))? == ["macml-helper"]
+    }
+}
+
+test "extract_helper keeps an intact helper" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let before = std.sys.Fs.stat(extract_helper(dir.path())?)?
+        let after = std.sys.Fs.stat(extract_helper(dir.path())?)?
+        assert before.inode == after.inode
+        assert before.modified == after.modified
+    }
+}
+
+test "extract_helper replaces a helper that was changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let path = extract_helper(dir.path())?
+
+        std.sys.Fs.write_atomic(path, b"tampered")?
+        assert !is_intact(path)
+        let _ = extract_helper(dir.path())?
+        assert is_intact(path)
+
+        std.sys.Fs.remove(path)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o400)?
+        try std.sys.Fs.write_all(fd, std.sys.Fs.read("helper/macml-helper") ?? [])
+        std.sys.Fs.close(move fd)?
+        assert !is_intact(path)
+        let _ = extract_helper(dir.path())?
+        assert is_intact(path)
+
+        let other = dir.join("other")?
+        std.sys.Fs.rename(path, other)?
+        std.sys.Fs.symlink(other, path)?
+        assert !is_intact(path)
+        let _ = extract_helper(dir.path())?
+        assert is_intact(path)
+        assert names_in(helper_dir(dir.path()))? == ["macml-helper"]
+    }
+}
+
+test "helpers are extracted at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let cache = dir.join("macml")?
+        let numbers: Vec<u64> = [n for n in 0..20]
+        let paths = std.tasks.par_map(numbers, { _ => extract_helper(cache) ?? "failed" })
+        assert paths.all({ path => path == paths[0] })
+        assert is_intact(paths[0])
+        assert names_in(helper_dir(cache))? == ["macml-helper"]
+    }
+}
+
+test "a relative cache folder is made absolute" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let up = "../".repeat(40)
+        let path = Program.choose(Config { cache_dir: .Some("$up${dir.path()[1..]}") }).prepare()?
+        assert std.path.is_abs(path)
+        assert !path.contains("..")
+        assert is_intact(path)
+    }
+}
+
+test "a helper path is used before the embedded helper" {
+    let program = Program.choose(Config { helper_path: .Some("/from/config"), cache_dir: .Some("/cache") })
+    assert program is .Installed { .. }
+    provide { std.sys.MemFs } { assert program.prepare()? == "/from/config" }
+}
+
+test "the environment chooses the helper" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MACML_HELPER_PATH", "")
+        assert Config.from_env() == Config {}
+        std.sys.Env.Test.set("MACML_HELPER_PATH", "/from/env")
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert Config.from_env() == Config {
+            helper_path: .Some("/from/env"),
+            cache_dir: .Some("/home/me/.cache/macml"),
+        }
+    }
+}

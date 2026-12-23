@@ -1,0 +1,9 @@
+/// Prints the text in images.
+Package {
+    name: "ocr"
+    entry: "ocr.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "macml", caps: [.Env, .Fs, .Process] }
+    ]
+}

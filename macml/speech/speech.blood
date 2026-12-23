@@ -1,0 +1,163 @@
+/// Transcription of audio files on the device, with Apple's Speech framework.
+///
+/// Each locale needs a speech model. [[status]] tells whether one is installed and [[install]]
+/// downloads it. Where a function takes a `locale`, it is a BCP 47 tag such as `en-US` or `fr`,
+/// and `.None` is the system's. A tag without a region picks the closest supported locale.
+namespace macml.speech
+
+/// The text of an audio file.
+@derive(std.Eq, std.Show)
+pub struct Transcript {
+    pub text: str,
+
+    /// The locale that transcribed the audio, as a BCP 47 tag.
+    pub locale: str,
+    pub segments: Vec<Segment>,
+}
+
+/// A stretch of speech, usually a sentence. Times count from the start of the audio.
+@derive(std.Eq, std.Show)
+pub struct Segment {
+    pub text: str,
+    pub start: std.time.Duration,
+    pub end: std.time.Duration,
+    pub words: Vec<Word>,
+}
+
+/// A word and where it is in the audio.
+@derive(std.Eq, std.Show)
+pub struct Word {
+    pub text: str,
+    pub start: std.time.Duration,
+    pub end: std.time.Duration,
+
+    /// Between 0 and 1.
+    pub confidence: f64,
+}
+
+/// The availability of a locale's speech model.
+@derive(std.Eq, std.Show, Copy)
+pub enum Status {
+    /// The locale can't be transcribed.
+    Unsupported,
+
+    /// The locale can be transcribed once its model is installed.
+    Supported,
+
+    /// The model is being downloaded.
+    Downloading,
+
+    /// The locale is ready to transcribe.
+    Installed,
+}
+
+@derive(std.Json)
+priv struct TranscribeParams {
+    path: str,
+    @std.Json(omit_empty: true) locale: Option<str>,
+}
+
+@derive(std.Json)
+priv struct TranscribeAnswer {
+    text: str,
+    locale: str,
+    segments: Vec<SegmentAnswer>,
+}
+
+/// Times are in seconds.
+@derive(std.Json)
+priv struct SegmentAnswer {
+    text: str,
+    start: f64,
+    end: f64,
+    words: Vec<WordAnswer>,
+}
+
+@derive(std.Json)
+priv struct WordAnswer {
+    text: str,
+    start: f64,
+    end: f64,
+    confidence: f64,
+}
+
+@derive(std.Json)
+priv struct LocaleParams {
+    @std.Json(omit_empty: true) locale: Option<str>,
+}
+
+@derive(std.Json)
+priv struct StatusAnswer {
+    status: str,
+}
+
+@derive(std.Json)
+priv struct LocalesAnswer {
+    locales: Vec<str>,
+}
+
+@derive(std.Json, Copy)
+priv struct Nothing {}
+
+priv const TRANSCRIBE: str = "speech.transcribe"
+priv const STATUS: str = "speech.status"
+
+/// Transcribes the audio file at `path`. It reads any format that Core Audio does, such as WAV,
+/// AIFF, M4A and MP3.
+///
+/// It fails with [[macml.Error.Unavailable]] if the locale's model is not installed.
+pub fn transcribe(path: str, locale: Option<str>) -> Transcript needs { macml.Client, std.sys.Fs } fails { macml.Error } {
+    let answer = macml.request<TranscribeParams, TranscribeAnswer>(
+        TRANSCRIBE,
+        TranscribeParams { path: macml.absolute_path(TRANSCRIBE, path)?, locale: locale.clone() },
+    )?
+    Transcript {
+        text: answer.text.clone(),
+        locale: answer.locale.clone(),
+        segments: [
+            Segment {
+                text: s.text.clone(),
+                start: seconds(s.start),
+                end: seconds(s.end),
+                words: [
+                    Word {
+                        text: w.text.clone(),
+                        start: seconds(w.start),
+                        end: seconds(w.end),
+                        confidence: w.confidence,
+                    }
+                    for w in s.words
+                ],
+            }
+            for s in answer.segments
+        ],
+    }
+}
+
+/// Whether `locale` can be transcribed.
+pub fn status(locale: Option<str>) -> Status needs { macml.Client } fails { macml.Error } {
+    let answer = macml.request<LocaleParams, StatusAnswer>(STATUS, LocaleParams { locale: locale.clone() })?
+    match answer.status {
+        "installed" => .Installed,
+        "downloading" => .Downloading,
+        "supported" => .Supported,
+        "unsupported" => .Unsupported,
+        other => fail .Helper { op: STATUS, message: "unknown status $other" },
+    }
+}
+
+/// Downloads and installs the speech model for `locale`, if it is not installed already. The
+/// download can take a minute or more. A cancelled call ends at once, but a download that has
+/// started may still finish.
+pub fn install(locale: Option<str>) needs { macml.Client } fails { macml.Error } {
+    let _ = macml.request<LocaleParams, Nothing>("speech.install", LocaleParams { locale: locale.clone() })?
+}
+
+/// The locales that transcription supports, as BCP 47 tags.
+pub fn locales() -> Vec<str> needs { macml.Client } fails { macml.Error } {
+    let answer = macml.request<Nothing, LocalesAnswer>("speech.locales", Nothing {})?
+    let LocalesAnswer { locales } = move answer
+    locales
+}
+
+priv fn seconds(s: f64) -> std.time.Duration { std.time.nanos((s * 1e9).round().to_u64()) }

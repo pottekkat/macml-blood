@@ -16,52 +16,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    env:
-      GOOS: darwin
-      GOARCH: arm64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
-      - run: go fix -diff ./...
-      - run: go mod tidy -diff
-
+  # On Linux the tests use stand-ins for the helper. The macOS job also starts
+  # the real one. Tests tagged live need models that hosted runners don't have,
+  # so run `make check` on a Mac before pushing.
   test:
-    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        go: [oldstable, stable]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ matrix.go }}
-      - run: go test -race -shuffle=on ./...
-      - run: make vuln
-
-  # The macOS job runs on a self-hosted runner on an Apple silicon Mac. It
-  # never runs code from forks.
-  macos:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
-      - run: make verify-helper swift-lint
-      - run: go test -race -shuffle=on -count=1 ./...
+      # Installs the toolchain that workspace.blood names.
+      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      - run: make typecheck lint
+      - run: blood test --skip-tag live
+      - if: runner.os == 'macOS'
+        run: make swift-lint

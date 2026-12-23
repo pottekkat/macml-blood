@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.m4a binary
+helper/macml-helper binary
+macml/helper_image.blood -diff linguist-generated
+package.lock linguist-generated

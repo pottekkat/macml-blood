@@ -1,0 +1,13 @@
+/// Asks the on-device language model a question.
+Package {
+    name: "ask"
+    entry: "ask.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    // For std.os.Libc, which macml.fm needs to connect to its socket.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "macml", caps: [.Env, .Fs, .Process] }
+        Dep { name: "macml.fm", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

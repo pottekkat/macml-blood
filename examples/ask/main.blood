@@ -1,0 +1,144 @@
+/// Sends a prompt to Apple's on-device language model and prints the answer as it arrives. It
+/// needs macOS 27 with Apple Intelligence turned on.
+///
+/// ```sh
+/// blood run ask.main -- --system "Answer in one sentence." What is the capital of Japan?
+/// ```
+namespace ask
+
+/// Asks the on-device language model
+@derive(cli.Command)
+pub struct Args {
+    /// Instructions for the model, sent as the system message
+    @cli.Command(last_wins: true, value_name: "TEXT")
+    pub system: Option<str>,
+
+    /// The prompt
+    @cli.Command(positional: true)
+    pub prompt: Vec<str>,
+}
+
+@derive(std.Json)
+struct Request {
+    model: str,
+    messages: Vec<Message>,
+    stream: bool,
+}
+
+@derive(std.Json)
+struct Message {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+struct Chunk {
+    choices: Vec<Choice> = [],
+    error: Option<Problem> = .None,
+}
+
+@derive(std.Json)
+struct Choice { delta: Delta }
+
+@derive(std.Json)
+struct Delta { content: Option<str> = .None }
+
+@derive(std.Json)
+struct Problem { message: str }
+
+/// Why there is no answer, or only a part of it.
+struct NoAnswer { message: str }
+
+/// The value of `result`, or its error as a [[NoAnswer]].
+fn answered<T: ?Discard, E: std.Show>(move result: std.Result<T, E>) -> T fails { NoAnswer } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail NoAnswer { message: "$e" },
+    }
+}
+
+pub fn main() -> u8
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio,
+    } {
+    cli.run<Args>({ args =>
+        if args.prompt.is_empty() { return cli.report(cli.refuse("ask: give a prompt")) }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            try {
+                provide { macml.fm.Serve(std.sys.temp_dir()) } { print_answer(args)? }
+                0
+            } catch {
+                NoAnswer { message } => { std.sys.Stdio.eprintln("ask: $message"); 1 },
+                e => { std.sys.Stdio.eprintln("ask: $e"); 1 },
+            }
+        }
+    })
+}
+
+fn print_answer(args: Args) needs { http.Client, std.sys.Stdio } fails { NoAnswer } {
+    let messages: Vec<Message> = []
+    if args.system is .Some(content) { messages.push(Message { role: "system", content: content.clone() }) }
+    messages.push(Message { role: "user", content: std.text.join(args.prompt, " ") })
+    let request = http.ClientRequest.post("${macml.fm.BASE_URL}/chat/completions")
+        .with_json_body(std.json.encode(Request { model: "system", messages, stream: true }))
+        .with_timeout(http.ClientTimeout.streaming())
+
+    let (status, _, body) = http.OpenedResponse.into_parts(answered(try http.Client.open(request))?)
+    defer body.close_quiet()
+    if status != 200 { fail NoAnswer { message: "HTTP status $status: ${read_problem(mut body)?}" } }
+
+    let parser = http.SseParser.new()
+    loop {
+        let chunk = answered(try http.Client.read_body(mut body, 4096))?
+        let at: u64 = 0
+        while next_event(mut parser, chunk.data, mut at)? is .Some(event) {
+            if event.data == "[DONE]" {
+                answered(try std.sys.Stdio.write_out("\n"))?
+                return
+            }
+            answered(try std.sys.Stdio.write_out(answer_text(event.data)?))?
+        }
+        if chunk.done { fail NoAnswer { message: "the answer ended early" } }
+    }
+}
+
+fn next_event(mut parser: http.SseParser, data: [u8], mut at: u64) -> Option<http.SseEvent> fails { NoAnswer } {
+    try { http.SseParser.step(mut parser, data, mut at)? } catch {
+        http.BadReply { .. } => fail NoAnswer { message: "the server sent a malformed event" },
+    }
+}
+
+/// The part of the answer that one event of the stream holds.
+fn answer_text(data: str) -> str fails { NoAnswer } {
+    let chunk = answered(try std.json.decode<Chunk>(data))?
+    if chunk.error is .Some(problem) { fail NoAnswer { message: problem.message.clone() } }
+    std.text.join([choice.delta.content.clone() ?? "" for choice in chunk.choices], "")
+}
+
+/// The error message in the body of a failed response.
+fn read_problem(mut body: http.BodyHandle) -> str needs { http.Client } fails { NoAnswer } {
+    let data: Vec<u8> = []
+    loop {
+        let chunk = answered(try http.Client.read_body(mut body, 4096))?
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    let text = std.text.from_utf8_lossy(data)
+    let parsed = try std.json.decode<Chunk>(text)
+    match parsed {
+        .Ok(Chunk { error: .Some(problem), .. }) => problem.message.clone(),
+        _ => text,
+    }
+}
+
+test "an event holds a part of the answer" {
+    assert answer_text("{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Tok\"}}]}")? == "Tok"
+    assert answer_text("{\"choices\":[{\"delta\":{}}]}")? == ""
+}
+
+test "an event can hold an error" {
+    let message = try { answer_text("{\"error\":{\"message\":\"too long\"}}")? } catch {
+        NoAnswer { message } => message,
+    }
+    assert message == "too long"
+}

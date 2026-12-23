@@ -1,0 +1,9 @@
+/// Finds the people, places and organizations in a text.
+Package {
+    name: "entities"
+    entry: "entities.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "macml", caps: [.Env, .Fs, .Process] }
+    ]
+}

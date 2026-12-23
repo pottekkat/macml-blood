@@ -1,0 +1,367 @@
+namespace macml.fm
+
+const CHAT_URL: str = "${BASE_URL}/chat/completions"
+
+/// Whether this Mac can run the model. A test that needs it returns early without it.
+fn is_ready() -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio }
+    fails { macml.Error } {
+    try {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(std.sys.temp_dir()) } { true }
+        }
+    } catch {
+        macml.Error.Unavailable { message, .. } => {
+            std.sys.Stdio.eprintln("skipped: $message")
+            false
+        },
+        e => fail e,
+    }
+}
+
+/// A folder with a path that is short enough for a socket.
+fn short_dir() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "m")?
+}
+
+/// Runs the fake server, which says about its models what `mode` picks. The program that starts it
+/// is written to `dir`.
+fn fake_config(dir: std.r#test.TempDir, mode: str) -> macml.Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.sys.Fs.resolve("fm/testdata/fake-fm.py")?
+    let path = dir.join("helper")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nexec python3 '$script' $mode\n"))?
+    macml.Config { helper_path: .Some(path) }
+}
+
+fn ask(stream: bool) -> http.ClientRequest {
+    let body = "{\"model\":\"system\",\"stream\":$stream,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word yes.\"}]}"
+    http.ClientRequest.post(CHAT_URL).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+}
+
+/// What the fake server answers when it is sent `body`.
+fn echo(body: str) -> str needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.post("${BASE_URL}/echo").with_json_body(body))?.text()?
+}
+
+/// Reads the rest of a response, at most `max_bytes` at a time.
+fn read_all(mut body: http.BodyHandle, max_bytes: u64) -> str needs { http.Client } fails { http.ClientError } {
+    let all: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut body, max_bytes)?
+        assert chunk.data.len() <= max_bytes
+        all.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+@derive(std.Json)
+struct Completion {
+    object: str,
+    choices: Vec<Choice>,
+}
+
+@derive(std.Json)
+struct Choice {
+    message: Message,
+}
+
+@derive(std.Json)
+struct Message {
+    content: str,
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "the system model is available" {
+    provide { std.os.Libc, std.sys.Host } {
+        if !is_ready()? { return }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                assert models()?.any({ m => m.name == "system" && m.available })
+            }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "a chat completion has an answer" {
+    provide { std.os.Libc, std.sys.Host } {
+        if !is_ready()? { return }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let completion = http.Client.execute(ask(false))?.filter_status_ok()?.json<Completion>()?
+                assert completion.object == "chat.completion"
+                assert completion.choices.len() == 1
+                assert !completion.choices[0].message.content.is_empty()
+            }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "a chat completion can be streamed" {
+    provide { std.os.Libc, std.sys.Host } {
+        if !is_ready()? { return }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(ask(true))?)
+                defer body.close()?
+                assert status == 200
+                assert (headers.get("content-type") ?? "").starts_with("text/event-stream")
+                assert std.text.trim(read_all(mut body, 64)?).ends_with("\ndata: [DONE]")
+            }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "two servers run side by side" {
+    provide { std.os.Libc, std.sys.Host } {
+        if !is_ready()? { return }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                provide { Serve(std.sys.temp_dir()) } { assert !models()?.is_empty() }
+                assert !models()?.is_empty()
+            }
+        }
+    }
+}
+
+test "models tells why one is not available" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                assert models()? == [
+                    Model { name: "system", available: true, reason: .None },
+                    Model { name: "pcc", available: false, reason: .Some("signed out") },
+                ]
+            }
+        }
+    }
+}
+
+test "Serve needs the system model" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cases = [
+            ("off", "Apple Intelligence is off"),
+            ("silent", "the system model is not available"),
+            ("none", "fm serve has no system model"),
+        ]
+        for (mode, want) in cases {
+            let dir = short_dir()?
+            defer dir.close()?
+            let why = try {
+                provide { macml.Client.Live(fake_config(dir, mode)?) } {
+                    provide { Serve(dir.path()) } { "started" }
+                }
+            } catch {
+                macml.Error.Unavailable { op, message } => "$op $message",
+                e => fail e,
+            }
+            assert why == "fm.serve $want"
+            assert [e.name.clone() for e in std.sys.Fs.list(dir.path())?] == ["helper"]
+        }
+    }
+}
+
+test "the socket's folder is removed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = short_dir()?
+        defer dir.close()?
+        let base = dir.join("t")?
+        std.sys.Fs.make_dir_all(base)?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(base) } {
+                let entries = std.sys.Fs.list(base)?
+                assert entries.len() == 1
+                assert entries[0].name.starts_with("macml-fm-")
+            }
+            assert std.sys.Fs.list(base)?.is_empty()
+        }
+    }
+}
+
+test "a long temporary folder is not used for the socket" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let long = dir.join("long".repeat(25))?
+        std.sys.Fs.make_dir_all(long)?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(long) } {
+                assert std.sys.Fs.list(long)?.is_empty()
+                assert !models()?.is_empty()
+            }
+        }
+    }
+}
+
+test "Serve reports a folder that can't be made" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let failure = try {
+            provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+                provide { Serve("/missing") } { "started" }
+            }
+        } catch {
+            macml.Error.Helper { op, message } => "$op $message",
+            e => fail e,
+        }
+        assert failure.starts_with("fm.serve make a folder for the socket: ")
+    }
+}
+
+test "a chat completion isn't streamed unless it asks" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let req = http.ClientRequest.post("${CHAT_URL}?trace=1")
+                for body in [http.ClientBody.Json { data: "{}" }, .Text { data: "{}" }, .Bytes { data: std.bytes.of_str("{}") }] {
+                    assert http.Client.execute(http.ClientRequest { body: body.clone(), ..req.clone() })?.text()? == "{\"stream\":false}"
+                }
+                let other = http.ClientRequest.post("${BASE_URL}/embeddings").with_json_body("{}")
+                assert http.Client.execute(other)?.text()? == "{}"
+            }
+        }
+    }
+}
+
+test "stream_default only changes an object without a stream" {
+    let changed = [
+        ("{\"model\":\"system\"}", "{\"model\":\"system\",\"stream\":false}"),
+        (" {\"model\":\"system\"} ", "{\"model\":\"system\",\"stream\":false}"),
+        ("{}", "{\"stream\":false}"),
+        ("{\"stream\":null}", "{\"stream\":false}"),
+        ("{\"seed\":12345678901234567890,\"t\":1.50}", "{\"seed\":12345678901234567890,\"t\":1.50,\"stream\":false}"),
+    ]
+    for (body, want) in changed { assert stream_default(body) == .Some(want.clone()) }
+    for body in ["{\"stream\":true}", "{\"stream\":false}", "[1,2]", "null", "not json", ""] {
+        assert stream_default(body) == .None
+    }
+}
+
+test "a body arrives whole in small reads" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let req = http.ClientRequest.get("${BASE_URL}/big")
+                let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+                defer body.close()?
+                assert read_all(mut body, 1000)? == "0123456789".repeat(50_000)
+            }
+        }
+    }
+}
+
+test "several responses are open at once" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let req = http.ClientRequest.get("${BASE_URL}/big")
+                let (_, _, first) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+                defer first.close()?
+                let (_, _, second) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+                defer second.close()?
+                assert http.Client.read_body(mut first, 3)?.data == std.bytes.of_str("012")
+                assert read_all(mut second, 100_000)?.len() == 500_000
+                assert read_all(mut first, 100_000)?.len() == 499_997
+            }
+        }
+    }
+}
+
+test "tasks share the client" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let numbers: Vec<u64> = [n for n in 0..40]
+                let answers = std.tasks.par_map(numbers, { n => echo("$n") ?? "failed" })
+                assert answers == ["$n" for n in numbers]
+            }
+        }
+    }
+}
+
+test "execute_all answers in order" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                let reqs = [
+                    http.ClientRequest.post("${BASE_URL}/echo").with_json_body("1"),
+                    http.ClientRequest.get("${BASE_URL}/missing"),
+                    http.ClientRequest { max_response_bytes: 10, ..http.ClientRequest.get("${BASE_URL}/big") },
+                    http.ClientRequest.post("${BASE_URL}/echo").with_json_body("2"),
+                ]
+                let answers = http.Client.execute_all(reqs, 4)
+                assert answers.len() == 4
+                assert answers[0] is .Ok(a) && a.text()? == "1"
+                assert answers[1] is .Ok(b) && b.status == 404
+                assert answers[2] is .Err(.Response { kind: .BodyTooLarge { .. }, .. })
+                assert answers[3] is .Ok(c) && c.text()? == "2"
+            }
+        }
+    }
+}
+
+test "a response that is cut off fails" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(fake_config(dir, "ready")?) } {
+            provide { Serve(std.sys.temp_dir()) } {
+                assert (try http.Client.get("${BASE_URL}/cut")) is .Err(_)
+                assert !models()?.is_empty()
+            }
+        }
+    }
+}
+
+test "Serve can be cancelled" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = short_dir()?
+        defer dir.close()?
+        let base = dir.join("t")?
+        std.sys.Fs.make_dir_all(base)?
+        let script = std.sys.Fs.resolve("macml/testdata/fake-helper.sh")?
+        provide { macml.Client.Live(macml.Config { helper_path: .Some(script) }) } {
+            provide { NeverServes } {
+                let is_cut_off = try {
+                    with_timeout(std.time.millis(200)) { start_quietly(base) }
+                    false
+                } catch {
+                    std.tasks.Timeout { .. } => true,
+                }
+                assert is_cut_off
+            }
+        }
+        assert std.sys.Fs.list(base)?.is_empty()
+    }
+}
+
+/// Has the fake helper wait for ever instead of starting a server.
+layer NeverServes: macml.Client needs { macml.Client } {
+    fn call(method: str, params: str) -> str fails { macml.Error } { macml.Client.call("wait", params)? }
+}
+
+fn start_quietly(base: str) needs { std.os.Libc, macml.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let _ = try { provide { Serve(base) } {} }
+}

@@ -1,0 +1,92 @@
+/// Prints the text in images.
+///
+/// ```sh
+/// blood run ocr.main -- --lang en-US,fr-FR receipt.jpg
+/// ```
+namespace ocr
+
+/// Prints the text in images
+@derive(cli.Command)
+pub struct Args {
+    /// Languages to recognize as comma-separated BCP 47 tags, by priority; detected if not given
+    @cli.Command(last_wins: true, value_name: "TAGS")
+    pub lang: Option<str>,
+
+    /// Use fast recognition, which is less accurate
+    pub fast: bool,
+
+    /// Print the bounding box and confidence of each line before its text
+    pub boxes: bool,
+
+    /// The images to read
+    @cli.Command(positional: true)
+    pub images: Vec<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli.run<Args>({ args =>
+        if args.images.is_empty() { return cli.report(cli.refuse("ocr: give at least one image")) }
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            try { print_images(args)? } catch {
+                e => { std.sys.Stdio.eprintln("ocr: $e"); 1 },
+            }
+        }
+    })
+}
+
+/// Prints the text of every image that can be read, and reports the others. Returns the exit code.
+fn print_images(args: Args) -> u8 needs { macml.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let options = text_options(args)
+    let code: u8 = 0
+    let printed = false
+    for path in args.images {
+        let result = try { macml.vision.recognize_text(path, options)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("ocr: $e")
+                code = 1
+                continue
+            },
+        }
+        let out = ""
+        if args.images.len() > 1 {
+            if printed { out.push("\n") }
+            out.push("==> $path <==\n")
+        }
+        for line in result.lines {
+            if args.boxes { out.push("${describe(line)} ") }
+            out.push("${line.text}\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        printed = true
+    }
+    code
+}
+
+fn text_options(args: Args) -> macml.vision.TextOptions {
+    macml.vision.TextOptions {
+        languages: match args.lang {
+            .Some(tags) => [std.text.trim(tag) for tag in tags.split(",")],
+            .None => [],
+        },
+        level: if args.fast { .Fast } else { .Accurate },
+    }
+}
+
+/// The corners of a line's box and its confidence, such as `(41,52)-(630,98) 0.50`.
+fn describe(line: macml.vision.TextLine) -> str {
+    let box = line.bounds
+    let confidence = std.text.fmt_f64_fixed(line.confidence, 2)
+    "(${box.x},${box.y})-(${box.x + box.width},${box.y + box.height}) $confidence"
+}
+
+test "languages are separated by commas" {
+    let args = cli.parse<Args>(["--lang", "en-US, fr-FR", "a.png"])?
+    let options = text_options(args)
+    assert options.languages == ["en-US", "fr-FR"]
+    assert options.level == .Accurate
+}
+
+test "a line is described by its corners" {
+    let bounds = macml.vision.Bounds { x: 10, y: -2, width: 30, height: 12 }
+    assert describe(macml.vision.TextLine { text: "hi", confidence: 0.5, bounds }) == "(10,-2)-(40,10) 0.50"
+}

@@ -1,0 +1,165 @@
+namespace macml.vision
+
+const HELLO: str = "macml/vision/testdata/hello.png"
+
+/// Whether two boxes are within 8 pixels of each other on every side.
+fn is_near(a: Bounds, b: Bounds) -> bool {
+    (a.x - b.x).abs() <= 8
+        && (a.y - b.y).abs() <= 8
+        && (a.x + a.width - b.x - b.width).abs() <= 8
+        && (a.y + a.height - b.y - b.height).abs() <= 8
+}
+
+/// Checks the result for the test image, upright or not.
+fn assert_hello(page: TextResult) needs { std.test.Asserts } {
+    assert page.width == 800 && page.height == 240
+    assert [line.text.clone() for line in page.lines] == ["Hello from macml", "The quick brown fox"]
+    if page.lines.len() != 2 { return }
+    assert is_near(page.lines[0].bounds, Bounds { x: 41, y: 55, width: 357, height: 37 })
+    assert is_near(page.lines[1].bounds, Bounds { x: 37, y: 145, width: 413, height: 45 })
+    assert page.lines.all({ line => line.confidence > 0.0 && line.confidence <= 1.0 })
+}
+
+/// Whether recognition fails because of its input.
+fn is_invalid(path: str, options: TextOptions) -> bool needs { macml.Client, std.sys.Fs } {
+    (try recognize_text(path, options)) is .Err(.InvalidInput { .. })
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "recognize_text finds lines at both levels" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert_hello(recognize_text(HELLO, TextOptions {})?)
+            assert_hello(recognize_text(HELLO, TextOptions { level: .Fast })?)
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "recognize_text turns the image upright" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert_hello(recognize_text("macml/vision/testdata/rotated.jpg", TextOptions {})?)
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "recognize_text_bytes takes an image file's contents" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert_hello(recognize_text_bytes(std.sys.Fs.read(HELLO)?, TextOptions {})?)
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "recognize_text takes options" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert_hello(recognize_text(HELLO, TextOptions {
+                languages: ["en-GB", "fr"],
+                language_correction: false,
+                custom_words: ["macml"],
+                min_text_height: 0.1,
+            })?)
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "a blank image has no lines" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let page = recognize_text("macml/vision/testdata/blank.png", TextOptions {})?
+            assert page == TextResult { width: 64, height: 64, lines: [] }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "input that Vision can't use is invalid" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert is_invalid("macml/vision/testdata/missing.png", TextOptions {})
+            assert is_invalid("vision/vision_tests.blood", TextOptions {})
+            assert is_invalid(HELLO, TextOptions { languages: ["xx"] })
+            assert (try recognize_text_bytes(b"not an image", TextOptions {})) is .Err(.InvalidInput { .. })
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "recognitions run at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let numbers: Vec<u64> = [n for n in 0..8]
+            let pages = std.tasks.par_map(numbers, { _ => try recognize_text(HELLO, TextOptions { level: .Fast }) })
+            for page in pages {
+                assert page is .Ok(_)
+                if page is .Ok(p) { assert_hello(p) }
+            }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "text_languages lists sorted tags for both levels" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            for level in [Level.Accurate, Level.Fast] {
+                let languages = text_languages(level)?
+                assert languages.contains("en")
+                let sorted = languages.clone()
+                sorted.sort()
+                assert languages == sorted
+            }
+        }
+    }
+}
+
+/// Answers every call with the request it was sent, in the message of an error.
+layer macml.Client.Echo: macml.Client {
+    fn call(method: str, params: str) -> str fails { macml.Error } {
+        fail .Helper { op: method.clone(), message: params.clone() }
+    }
+}
+
+fn sent(options: TextOptions) -> str needs { macml.Client } {
+    try { "${recognize_text_bytes(b"abc", options)?.lines.len()} lines" } catch {
+        macml.Error.Helper { message, .. } => message,
+        e => "$e",
+    }
+}
+
+test "options are sent only when they are set" {
+    provide { macml.Client.Echo } {
+        assert sent(TextOptions {}) == "{\"image\":{\"data\":\"YWJj\"},\"level\":\"accurate\",\"languageCorrection\":true}"
+        let options = TextOptions {
+            languages: ["en"],
+            level: .Fast,
+            language_correction: false,
+            custom_words: ["macml"],
+            min_text_height: 0.5,
+        }
+        assert sent(options) == "{\"image\":{\"data\":\"YWJj\"},\"languages\":[\"en\"],\"level\":\"fast\",\"languageCorrection\":false,\"customWords\":[\"macml\"],\"minTextHeight\":0.5}"
+    }
+}
+
+test "input is checked before anything is sent" {
+    provide { macml.Client.Echo, std.sys.MemFs } {
+        assert is_invalid("", TextOptions {})
+        assert (try recognize_text_bytes([], TextOptions {})) is .Err(.InvalidInput { .. })
+        assert is_invalid(HELLO, TextOptions { min_text_height: 2.0 })
+        assert is_invalid(HELLO, TextOptions { min_text_height: -0.1 })
+        assert is_invalid(HELLO, TextOptions { min_text_height: std.f64.NAN })
+    }
+}

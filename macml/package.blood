@@ -1,0 +1,10 @@
+/// `macml`: Apple's on-device Vision, Speech, Natural Language and Translation frameworks.
+Package {
+    name: "macml"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Process]
+    test_caps: [.Clock, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+    ]
+}

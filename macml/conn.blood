@@ -1,0 +1,283 @@
+namespace macml
+
+/// The version of the helper's protocol that this package speaks.
+priv const PROTOCOL_VERSION: i64 = 1
+
+/// The longest message either side may send.
+const MAX_MESSAGE_LEN: u64 = 64 * 1024 * 1024
+
+/// How long the helper gets to exit once its input is closed.
+priv const EXIT_GRACE_NS: u64 = 2_000_000_000
+
+/// How long one read waits. Messages that other tasks queue meanwhile are sent after it.
+priv const READ_WAIT_NS: u64 = 5_000_000
+
+/// How long a read waits while the helper's input pipe is full.
+priv const FULL_PIPE_WAIT_NS: u64 = 100_000
+
+/// How much of the end of the helper's standard error is kept to explain an exit.
+priv const STDERR_TAIL_LEN: u64 = 4 * 1024
+
+/// `EBADARCH` on macOS. The helper only runs on Apple silicon.
+priv const BAD_CPU_TYPE: i32 = 86
+
+/// A running helper and the bytes on their way to and from it. Messages are JSON-RPC 2.0, one
+/// on each line.
+struct Conn {
+    priv child: std.sys.IoChild,
+
+    /// Bytes to write, of which the first `written` have been.
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv written: u64 = 0,
+
+    /// Bytes read, of which the first `scanned` hold no newline.
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv scanned: u64 = 0,
+
+    priv stderr: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// What one step of [[Conn.poll]] saw.
+enum Polled {
+    Reply { reply: jsonrpc.Response },
+
+    /// Nothing for now, or the task scope was cancelled.
+    Quiet,
+
+    /// The connection can't be used any more. `reason` says why, unless the helper closed it.
+    Broken { reason: Option<str> },
+}
+
+@derive(std.Json, Copy)
+priv struct InitializeParams {
+    @std.Json(rename: "protocolVersion") protocol_version: i64,
+}
+
+@derive(std.Json, Copy)
+priv struct InitializeResult {
+    @std.Json(rename: "protocolVersion") protocol_version: i64,
+}
+
+/// Starts the helper at `path` and checks that it speaks this package's protocol.
+fn Conn.open(path: str) -> Conn needs { std.sys.Process } fails { Error } {
+    let child = try {
+        std.sys.spawn_io(std.sys.command(path), std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind: .Other { code: BAD_CPU_TYPE }, .. } => fail .UnsupportedPlatform,
+        e => fail .Helper { op: START, message: "start helper: $e" },
+    }
+    let conn = Conn { child }
+    let greeted = try conn.initialize()
+    match move greeted {
+        .Ok(polled) => match move polled {
+            .Reply { .. } => conn,
+            .Quiet => {
+                conn.abort()
+                fail .Cancelled { op: START }
+            },
+            .Broken { reason } => {
+                let why = conn.finish(reason)
+                fail .Helper { op: START, message: why }
+            },
+        },
+        .Err(e) => {
+            conn.abort()
+            fail e
+        },
+    }
+}
+
+/// Runs the handshake. It answers `.Reply` once the helper has accepted it, and `.Quiet` if the
+/// task scope was cancelled first.
+priv fn Conn.initialize(mut c: Conn) -> Polled fails { Error } {
+    let params = std.json.encode(InitializeParams { protocol_version: PROTOCOL_VERSION })
+    push_request(mut c.tx, 0, "initialize", params)?
+    loop {
+        let polled = c.poll()
+        match polled {
+            .Quiet => if std.tasks.scope_cancelled() { return polled },
+            .Reply { reply } => {
+                if reply.id.as_i64() is .Some(0) {
+                    let raw = result_of("initialize", reply.outcome)?
+                    let version = decode_answer<InitializeResult>("initialize", raw)?.protocol_version
+                    if version == PROTOCOL_VERSION { return polled }
+                    fail .Helper {
+                        op: START,
+                        message: "helper speaks protocol version $version, want $PROTOCOL_VERSION",
+                    }
+                }
+            },
+            .Broken { .. } => return polled,
+        }
+    }
+}
+
+/// Queues whole messages. They are written by the next [[Conn.poll]].
+fn Conn.queue(mut c: Conn, messages: [u8]) {
+    c.tx.push_bytes(messages)
+}
+
+/// Writes what the pipe takes, then waits a short while for a reply.
+fn Conn.poll(mut c: Conn) -> Polled {
+    if c.next_line() is .Some(polled) { return polled }
+    let wait: u64 = match c.flush() {
+        .Drained => READ_WAIT_NS,
+        .Full => FULL_PIPE_WAIT_NS,
+        // The helper is gone. What it said before that is still to be read.
+        .Closed => READ_WAIT_NS,
+    }
+    try {
+        if c.child.read_stdout_within(mut c.rx, wait)? == 0 { return .Broken { reason: .None } }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Quiet,
+        e => {
+            if std.tasks.scope_cancelled() { return .Quiet }
+            return .Broken { reason: .Some("read from helper: $e") }
+        },
+    }
+    c.next_line() ?? .Quiet
+}
+
+@derive(Copy)
+priv enum Flushed { Drained, Full, Closed }
+
+/// Writes queued messages until they run out or the pipe is full. It never blocks.
+fn Conn.flush(mut c: Conn) -> Flushed {
+    while c.written < c.tx.len() {
+        try {
+            c.written = c.written + c.child.write_some(c.tx.view_of()[c.written..])?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Full,
+            std.sys.IoError { .. } => return .Closed,
+        }
+    }
+    c.tx.clear()
+    c.written = 0
+    .Drained
+}
+
+/// Takes the next complete line out of the bytes already read.
+priv fn Conn.next_line(mut c: Conn) -> Option<Polled> {
+    let len = c.rx.len()
+    let end = std.bytes.find_byte(c.rx.view_of(), c.scanned, len, '\n')
+    if end == len {
+        c.scanned = len
+        return if c.scanned > MAX_MESSAGE_LEN { .Some(malformed("message is too large")) } else { .None }
+    }
+    let polled = parse_reply(c.rx.view_of()[0..end])
+    c.rx.consume(end + 1)
+    c.scanned = 0
+    .Some(polled)
+}
+
+priv fn parse_reply(line: [u8]) -> Polled {
+    let options = jsonrpc.Options.default().with_max_payload_bytes(MAX_MESSAGE_LEN)
+    try {
+        .Reply { reply: jsonrpc.parse_response_view_with(line, options)?.to_response()? }
+    } catch {
+        jsonrpc.Error { message, .. } => malformed(message),
+    }
+}
+
+priv fn malformed(why: str) -> Polled { .Broken { reason: .Some("malformed message from helper: $why") } }
+
+/// Whether the helper is still running. An idle helper can exit between calls.
+fn Conn.is_alive(mut c: Conn) -> bool {
+    (try c.child.try_wait()) is .Ok(.None)
+}
+
+/// Ends the connection and says why it ended: `reason` if there is one, otherwise how the helper
+/// exited and the last it wrote to standard error.
+fn Conn.finish(move c: Conn, reason: Option<str>) -> str needs { std.sys.Process } {
+    if reason is .Some(why) {
+        c.abort()
+        return why.clone()
+    }
+    c.child.close_stdin()
+    let exit = c.child.wait_within(EXIT_GRACE_NS) ?? .None
+    c.trim_stderr()
+    let tail = std.text.trim(std.text.from_utf8_lossy(c.stderr.view_of()))
+    c.abort()
+    let how = match exit {
+        .Some(.Code { code }) => "helper exited with status $code",
+        .Some(.Signal { number }) => "helper was killed by signal $number",
+        .Some(.Unknown) => "helper exited",
+        .None => "helper closed its output",
+    }
+    if tail.is_empty() { how } else { "$how: $tail" }
+}
+
+/// Closes the helper's input, which ends it, and kills it if it does not exit in time.
+fn Conn.close(move c: Conn) needs { std.sys.Process } {
+    let _ = c.finish(.None)
+}
+
+/// Kills the helper.
+fn Conn.abort(move c: Conn) needs { std.sys.Process } {
+    let Conn { child, .. } = move c
+    child.abort()
+}
+
+/// Reads what the helper has written to standard error and keeps the end of it.
+fn Conn.trim_stderr(mut c: Conn) {
+    loop {
+        let n = c.child.read_stderr_within(mut c.stderr, 0) ?? 0
+        if n == 0 { break }
+    }
+    if c.stderr.len() > STDERR_TAIL_LEN { c.stderr.consume(c.stderr.len() - STDERR_TAIL_LEN) }
+}
+
+/// Appends a request line to `out`.
+fn push_request(mut out: std.bytes.Bytes, id: i64, method: str, params: str) fails { Error } {
+    let start = out.len()
+    try {
+        jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id), method, .Some(params.clone()), mut out)?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .InvalidInput { op: method.clone(), message },
+    }
+    if out.len() - start > MAX_MESSAGE_LEN {
+        out.truncate(start)
+        fail .InvalidInput { op: method.clone(), message: "request is larger than 64 MiB" }
+    }
+    out.push_byte('\n')
+}
+
+@derive(std.Json, Copy)
+priv struct CancelParams { id: i64 }
+
+/// Appends a line that asks the helper to stop working on request `id`.
+fn push_cancel(mut out: std.bytes.Bytes, id: i64) {
+    let start = out.len()
+    try {
+        jsonrpc.encode_notification_typed_into("$$/cancelRequest", CancelParams { id }, mut out)?
+        out.push_byte('\n')
+    } catch {
+        // A number always encodes. If it ever did not, the helper would only finish for nothing.
+        jsonrpc.Error { .. } => out.truncate(start),
+    }
+}
+
+/// The result in `outcome`, or the error it stands for.
+fn result_of(op: str, outcome: jsonrpc.Outcome) -> str fails { Error } {
+    match outcome {
+        .Result { raw } => raw.clone(),
+        .Error { error } => fail error_of(op, error),
+    }
+}
+
+@derive(std.Json)
+priv struct NativeError { domain: str, code: i64 }
+
+fn error_of(method: str, error: jsonrpc.RpcError) -> Error {
+    let op = method.clone()
+    let message = error.message.clone()
+    match error.code {
+        1000 => .InvalidInput { op, message },
+        1001 => .Unavailable { op, message },
+        1002 => {
+            let native = (error.decode_data<NativeError>() ?? .None) ?? NativeError { domain: "", code: 0 }
+            .Framework { op, message, domain: native.domain, code: native.code }
+        },
+        _ => .Helper { op, message },
+    }
+}

@@ -1,0 +1,13 @@
+/// `macml.fm`: Apple's on-device language model, through `http.Client`.
+Package {
+    name: "macml.fm"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Stdio]
+    // For std.os.unix_connect. It links no C code.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "macml", caps: [.Env, .Fs, .Process] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

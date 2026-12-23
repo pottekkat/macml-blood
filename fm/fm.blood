@@ -1,0 +1,157 @@
+/// Apple's on-device language model, through the OpenAI-compatible server that ships with
+/// macOS 27.
+///
+/// [[Serve]] starts `fm serve` and provides an `http.Client` that is connected to it:
+///
+/// ```blood
+/// provide { macml.Client.Live(macml.Config.from_env()) } {
+///     provide { macml.fm.Serve(std.sys.temp_dir()) } {
+///         let reply = http.Client.post("${macml.fm.BASE_URL}/chat/completions", .Json { data: body })?
+///     }
+/// }
+/// ```
+///
+/// The server listens on a Unix socket in a private folder, so no other user or website can reach
+/// it. Code that takes an `http.Client` and a base URL, such as an OpenAI client library, works
+/// with it as it is.
+///
+/// [[Serve]] needs `std.os.Libc` to connect to that socket, so list it in the `needs` of your `main`,
+/// and declare `ffi: Ffi {}` in your package.
+///
+/// Before `fm serve` runs for the first time, an administrator must accept the Foundation Models
+/// terms with `sudo fm license`.
+///
+/// The model reads 8,192 tokens at once, its answer included. `fm serve` ignores `max_tokens` and
+/// `logprobs`, and rejects `stop`, `n` above 1 and the `json_object` response format. Use
+/// `json_schema` for structured output.
+namespace macml.fm
+
+/// The base URL of the server's OpenAI-compatible API. It only means something to the
+/// `http.Client` that [[Serve]] provides.
+pub const BASE_URL: str = "http://fm/v1"
+
+priv const HEALTH_URL: str = "http://fm/health"
+
+const SERVE: str = "fm.serve"
+
+/// How often, and how many times, a starting server is asked whether it is ready.
+priv const READY_CHECK_MS: i64 = 20
+priv const READY_CHECKS: u64 = 50
+
+/// A model the server offers.
+@derive(std.Eq, std.Show)
+pub struct Model {
+    /// The name to give as the `model` of a request: `system` for the on-device model, `pcc` for
+    /// Private Cloud Compute.
+    pub name: str,
+    pub available: bool,
+
+    /// Why the model is not available.
+    pub reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Health {
+    models: Vec<ModelStatus>,
+}
+
+@derive(std.Json)
+priv struct ModelStatus {
+    name: str,
+    available: bool,
+    reason: Option<str> = .None,
+}
+
+/// Starts `fm serve` and connects an `http.Client` to it. Every request goes to the server,
+/// whatever its host.
+///
+/// The server's socket is made in a new private folder in `temp_dir`, which is usually
+/// [[std.sys.temp_dir]]. If that makes its path too long for a socket, the folder is made in `/tmp`
+/// instead. The folder is removed at the end of the `provide` block. The server itself belongs to
+/// `macml.Client`, and stops when that does.
+///
+/// It fails with `macml.Error.Unavailable` if this Mac has no `fm` command, which needs macOS 27,
+/// or if the on-device model is not available, for example because Apple Intelligence is turned
+/// off.
+///
+/// `fm serve` streams its answer unless a chat completion sets `stream` to false, which most
+/// OpenAI clients leave out. The client sets it to false in requests that don't set it.
+///
+/// A long answer can take more time than the default `http.ClientTimeout` allows.
+/// `http.ClientTimeout.streaming()` has no limit on the whole request.
+pub layer Serve(temp_dir: str): http.Client
+    needs { std.os.Libc, macml.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { macml.Error } {
+    let socket: Socket = Socket.make(temp_dir)?
+    defer remove_folder(move socket)
+    let _ready: () = start(socket)?
+    let streams: std.sync.Mutex<Streams> = std.sync.Mutex.new(Streams.new())
+    defer close_streams(move streams)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        open_stream(streams, socket, req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        read_stream(streams, handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        close_stream(streams, move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        // The server answers one request at a time anyway.
+        execute_in_turn(socket, reqs)
+    }
+}
+
+/// The server's models and whether each is available.
+pub fn models() -> Vec<Model> needs { http.Client } fails { http.ClientError } {
+    let health = http.Client.get(HEALTH_URL)?.filter_status_ok()?.json<Health>()?
+    models_of(health)
+}
+
+priv fn models_of(health: Health) -> Vec<Model> {
+    [
+        Model { name: m.name.clone(), available: m.available, reason: m.reason.clone() }
+        for m in health.models
+    ]
+}
+
+@derive(std.Json)
+priv struct ServeParams {
+    socket: str,
+}
+
+/// Has the helper start the server, and waits until the model is ready.
+priv fn start(socket: Socket) needs { std.os.Libc, macml.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { macml.Error } {
+    let _ = macml.Client.call(SERVE, std.json.encode(ServeParams { socket: socket.path.clone() }))?
+    // The socket exists once fm serve has bound it, which can be a moment before it accepts
+    // connections.
+    let found: Vec<Model> = loop (tries: u64 = 1) {
+        let answer = try health(socket)
+        match move answer {
+            .Ok(found) => { break found },
+            .Err(e) => {
+                if std.tasks.scope_cancelled() { fail .Cancelled { op: SERVE } }
+                if tries == READY_CHECKS { fail .Helper { op: SERVE, message: e.describe() } }
+            },
+        }
+        std.time.sleep(std.time.millis(READY_CHECK_MS))
+        continue(tries + 1)
+    }
+    require_system_model(found)?
+}
+
+priv fn health(socket: Socket) -> Vec<Model> needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let req = http.ClientRequest.get(HEALTH_URL)
+    let answer = execute(socket, req, req.max_response_bytes)?.filter_status_ok()?
+    models_of(answer.json<Health>()?)
+}
+
+fn require_system_model(found: [Model]) fails { macml.Error } {
+    for m in found {
+        if m.name != "system" { continue }
+        if m.available { return }
+        fail .Unavailable { op: SERVE, message: m.reason.clone() ?? "the system model is not available" }
+    }
+    fail .Unavailable { op: SERVE, message: "fm serve has no system model" }
+}

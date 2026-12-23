@@ -1,0 +1,103 @@
+namespace macml
+
+/// The `op` of errors from starting the helper.
+const START: str = "start"
+
+/// The longest an extracted helper can be. It only guards the decompressor.
+priv const MAX_HELPER_LEN: u64 = 64 * 1024 * 1024
+
+priv const DIR_MODE: u32 = 0o700
+priv const HELPER_MODE: u32 = 0o500
+priv const OWNER_EXEC: u16 = 0o100
+
+/// The helper that a [[Client.Live]] layer runs.
+enum Program {
+    Installed { path: str },
+
+    /// The embedded helper, extracted under `cache_dir` when it is first needed.
+    Embedded { cache_dir: str },
+
+    /// There is no helper to run. Every call fails with `error`.
+    Missing { error: Error },
+}
+
+fn Program.choose(config: Config) -> Program {
+    if config.helper_path is .Some(path) {
+        if std.path.is_abs(path) { return .Installed { path: path.clone() } }
+        return .Missing { error: .InvalidInput { op: START, message: "helper path $path is not absolute" } }
+    }
+    if std.os.target() != .MacOs { return .Missing { error: .UnsupportedPlatform } }
+    if config.cache_dir is .Some(dir) { return .Embedded { cache_dir: dir.clone() } }
+    .Missing {
+        error: .InvalidInput { op: START, message: "Config has neither a helper path nor a cache folder" },
+    }
+}
+
+/// The path of a helper that is ready to run.
+fn Program.prepare(p: Program) -> str needs { std.sys.Fs } fails { Error } {
+    let cache_dir = match p {
+        .Installed { path } => return path.clone(),
+        .Embedded { cache_dir } => cache_dir,
+        .Missing { error } => fail error.clone(),
+    }
+    try {
+        extract_helper(std.sys.Fs.resolve(cache_dir)?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let e = std.sys.IoError { path, kind }
+            fail .Helper { op: START, message: "extract helper: $e" }
+        },
+        e => fail .Helper { op: START, message: "decompress helper: $e" },
+    }
+}
+
+/// Makes sure the embedded helper is in `cache_dir` and returns its path. Each version of the
+/// helper has its own folder, named after its hash.
+fn extract_helper(cache_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let dir = "$cache_dir/${HELPER_SHA256[0..16]}"
+    let path = "$dir/macml-helper"
+    if is_intact(path) { return path }
+
+    if std.path.parent_view(cache_dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
+    make_private_dir(cache_dir)?
+    make_private_dir(dir)?
+    let bytes = std.compress.zstd.decompress(HELPER_ZST, MAX_HELPER_LEN)?
+
+    // Written under another name and renamed, so no other process can run half a helper.
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed("macml-helper")
+    let temp = std.os.temp_name(dir, ".macml-helper", pid, seed)
+    errdefer remove_quiet(temp)
+    write_helper(temp, bytes)?
+    std.sys.Fs.rename(temp, path)?
+    path
+}
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = try std.sys.Fs.create_dir_mode(path, DIR_MODE)
+    if made is .Err(e) && !(e.kind is .Exists) { fail e }
+}
+
+priv fn write_helper(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, HELPER_MODE)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Whether `path` is the embedded helper, unmodified and ready to run. A link is refused, because
+/// what it points to could change after this check.
+priv fn is_intact(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        stat.kind is .File
+            && stat.mode & OWNER_EXEC != 0
+            && stat.len == HELPER_LEN
+            && std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path)?)) == HELPER_SHA256
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

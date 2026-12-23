@@ -1,0 +1,9 @@
+/// Prints the speech in an audio file, and can translate it.
+Package {
+    name: "transcribe"
+    entry: "transcribe.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "macml", caps: [.Env, .Fs, .Process] }
+    ]
+}

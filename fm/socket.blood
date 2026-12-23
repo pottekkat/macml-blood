@@ -1,0 +1,94 @@
+namespace macml.fm
+
+/// The longest path a Unix socket can have on macOS.
+const MAX_SOCKET_PATH: u64 = 103
+
+/// Where the server listens: a socket in a folder that only this user can open.
+struct Socket {
+    folder: str,
+    path: str,
+}
+
+/// Makes the folder in `temp_dir`, or in `/tmp` if the socket's path would be too long there.
+fn Socket.make(temp_dir: str) -> Socket needs { std.sys.Fs } fails { macml.Error } {
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("macml-fm")
+    // The whole nonce would use up a lot of a socket's path.
+    let name = "macml-fm-$pid-${nonce % 1_000_000_000}"
+    for base in [temp_dir.clone(), "/tmp"] {
+        let folder = std.path.join(base, name)
+        let path = std.path.join(folder, "fm.sock")
+        if path.len() > MAX_SOCKET_PATH { continue }
+        try {
+            std.sys.Fs.create_dir_mode(folder, 0o700)?
+        } catch {
+            e => fail .Helper { op: SERVE, message: "make a folder for the socket: $e" },
+        }
+        return Socket { folder, path }
+    }
+    fail .Helper { op: SERVE, message: "no folder has a short enough path for a socket" }
+}
+
+/// The helper also removes the folder when it stops, so it may be gone already.
+fn remove_folder(move socket: Socket) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(socket.folder)
+}
+
+/// Connects to the server and sends `req`.
+fn Socket.send(socket: Socket, req: http.ClientRequest, max_body_bytes: Option<u64>) -> http.HttpStream
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    let fd = try {
+        // Not std.sys.Unix: it isn't shareable, so a layer of http.Client can't hold it.
+        std.os.unix_connect(socket.path)?
+    } catch {
+        std.os.Errno { code } => {
+            let detail = "${std.sys.io_of(code, socket.path)}"
+            fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail } }
+        },
+    }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes }
+    provide { http.TlsNone } {
+        match with_stream_default(req) {
+            .Some(changed) => http.HttpStream.open_fd(move fd, changed, config)?,
+            .None => http.HttpStream.open_fd(move fd, req, config)?,
+        }
+    }
+}
+
+/// `req` with `stream` set to false, if it is a chat completion that doesn't set it.
+priv fn with_stream_default(req: http.ClientRequest) -> Option<http.ClientRequest> {
+    if req.method != .Post || !path_of(req.url).ends_with("/chat/completions") { return .None }
+    let body = match req.body {
+        .Empty => return .None,
+        .Json { data } | .Text { data } => stream_default(data)?,
+        .Bytes { data } => stream_default(std.text.from_utf8_slice(data) ?? "")?,
+    }
+    let changed = req.clone()
+    changed.body = match req.body {
+        .Text { .. } => .Text { data: body },
+        .Bytes { .. } => .Bytes { data: std.bytes.of_str(body) },
+        _ => .Json { data: body },
+    }
+    .Some(changed)
+}
+
+priv fn path_of(url: str) -> str {
+    let end = url.find("?") ?? url.len()
+    url[0..end].clone()
+}
+
+/// `body` with `"stream": false`, if it is a JSON object whose `stream` is missing or null.
+fn stream_default(body: str) -> Option<str> {
+    let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let .Object { keys, values } = parsed else { return .None }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "stream" {
+            out.push(keys[i], values[i])
+        } else if !values[i].is_null() {
+            return .None
+        }
+    }
+    out.push("stream", .Bool { value: false })
+    .Some(out.finish().encode())
+}

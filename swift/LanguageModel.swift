@@ -8,7 +8,7 @@ struct ServeParams: Decodable {
 let fmPath = "/usr/bin/fm"
 
 // The fm servers this helper started. They stop when the helper exits, so a
-// server never outlives the Go program that asked for it. Once closing is
+// server never outlives the program that asked for it. Once closing is
 // set, no new server starts.
 let servers = Mutex<(closing: Bool, running: [(process: Process, socket: String)])>(
     (false, []))
@@ -23,7 +23,7 @@ func stopServers() {
     }
     for server in running {
         server.process.waitUntilExit()
-        // Go made the socket's directory for this server alone; rmdir
+        // macml made the socket's directory for this server alone; rmdir
         // leaves it if anything else is in it.
         rmdir((server.socket as NSString).deletingLastPathComponent)
     }

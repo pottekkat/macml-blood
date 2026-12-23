@@ -1,0 +1,154 @@
+namespace macml.nl
+
+@tag("live")
+test "detect_language tells languages apart" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let samples = [
+                ("ഇത് മലയാളമാണ്", "ml"),
+                ("Hello world, this is a test.", "en"),
+                ("Das ist gut", "de"),
+                ("Bonjour", "fr"),
+                ("这是一个测试", "zh-Hans"),
+            ]
+            for (text, want) in samples {
+                let language = detect_language(text)?
+                assert language.tag == want
+                assert language.confidence > 0.0 && language.confidence <= 1.0
+            }
+        }
+    }
+}
+
+@tag("live")
+test "text without a language is invalid" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            for text in ["", "12345"] {
+                assert (try detect_language(text)) is .Err(.InvalidInput { .. })
+                assert language_hypotheses(text, 3)?.is_empty()
+            }
+        }
+    }
+}
+
+@tag("live")
+test "language_hypotheses puts the most likely first" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let languages = language_hypotheses("Bonjour", 3)?
+            assert languages.len() >= 1 && languages.len() <= 3
+            assert languages[0].tag == "fr"
+            for i in 1..languages.len() {
+                assert languages[i - 1].confidence >= languages[i].confidence
+            }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 120000)
+test "entities finds people, places and organizations" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let text = "Anu met Rahul Kumar at the Koramangala office of Infosys in Bengaluru."
+            let found = entities(text, .None)?
+            assert [(e.text.clone(), e.kind) for e in found] == [
+                ("Anu", EntityKind.Person),
+                ("Rahul Kumar", EntityKind.Person),
+                ("Koramangala", EntityKind.Place),
+                ("Infosys", EntityKind.Organization),
+                ("Bengaluru", EntityKind.Place),
+            ]
+            for e in found { assert text[e.start..e.end] == e.text }
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 120000)
+test "entities works in French, given or detected" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let languages: Vec<Option<str>> = [.Some("fr"), .Some("fr-CA"), .None]
+            for language in languages {
+                let found = entities("Emmanuel Macron a visité Marseille avec Renault.", language)?
+                assert found.any({ e => e.text == "Marseille" && e.kind == .Place })
+            }
+        }
+    }
+}
+
+@tag("live")
+test "entities needs a language it knows" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert (try entities("രാഹുൽ കൊച്ചിയിൽ താമസിക്കുന്നു.", .None)) is .Err(.Unavailable { .. })
+            assert (try entities("12345", .None)) is .Err(.InvalidInput { .. })
+        }
+    }
+}
+
+@tag("live")
+test "tokenize splits text into units" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let samples: Vec<(str, Unit, Vec<str>)> = [
+                (
+                    "Don't stop. It's 3.5 km to São Paulo!",
+                    .Word,
+                    ["Don't", "stop", "It's", "3.5", "km", "to", "São", "Paulo"],
+                ),
+                (
+                    "രാഹുൽ കൊച്ചിയിൽ താമസിക്കുന്നു. ഇത് നല്ലതാണ്.",
+                    .Sentence,
+                    ["രാഹുൽ കൊച്ചിയിൽ താമസിക്കുന്നു.", "ഇത് നല്ലതാണ്."],
+                ),
+                ("First paragraph.\n\nSecond one.\n", .Paragraph, ["First paragraph.", "Second one."]),
+            ]
+            for (text, unit, want) in samples {
+                let tokens = tokenize(text, unit)?
+                assert [t.text.clone() for t in tokens] == want
+                for t in tokens { assert text[t.start..t.end] == t.text }
+            }
+        }
+    }
+}
+
+@tag("live")
+test "analyses run at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let numbers: Vec<u64> = [n for n in 0..8]
+            let tags = std.tasks.par_map(numbers, { _ => try detect_language("Esto está en español") })
+            for tag in tags {
+                assert tag is .Ok(_)
+                if tag is .Ok(language) { assert language.tag == "es" }
+            }
+            let counts = std.tasks.par_map(numbers, { _ => (tokenize("one two three", .Word) ?? []).len() })
+            assert counts.all({ n => n == 3 })
+        }
+    }
+}
+
+/// Answers every call with one span of an unknown kind.
+layer macml.Client.Odd: macml.Client {
+    fn call(method: str, params: str) -> str fails { macml.Error } {
+        "{\"spans\":[{\"text\":\"a\",\"start\":0,\"end\":1,\"kind\":\"animal\"}]}"
+    }
+}
+
+test "input is checked before anything is sent" {
+    provide { macml.Client.Odd } {
+        assert entities("", .None)?.is_empty()
+        assert tokenize("", .Word)?.is_empty()
+        assert (try language_hypotheses("Bonjour", 0)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "an unknown entity kind is the helper's fault" {
+    provide { macml.Client.Odd } {
+        assert (try entities("a", .None)) is .Err(.Helper { .. })
+        assert tokenize("a", .Word)? == [Token { text: "a", start: 0, end: 1 }]
+    }
+}

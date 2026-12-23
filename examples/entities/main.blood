@@ -1,0 +1,56 @@
+/// Prints the language of a text and the names of people, places and organizations in it.
+///
+/// ```sh
+/// blood run entities.main -- "Maria met John in London."
+/// ```
+namespace entities
+
+/// Prints the language of a text and the names in it
+@derive(cli.Command)
+pub struct Args {
+    /// The text; read from standard input if there is none
+    @cli.Command(positional: true)
+    pub text: Vec<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli.run<Args>({ args => run(args) })
+}
+
+fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let text = try { read_text(args)? } catch {
+        e => { std.sys.Stdio.eprintln("entities: $e"); return 1 },
+    }
+    let report = try {
+        provide { macml.Client.Live(macml.Config.from_env()) } { describe(text)? }
+    } catch {
+        e => { std.sys.Stdio.eprintln("entities: $e"); return 1 },
+    }
+    try {
+        std.sys.Stdio.write_out(report)?
+        0
+    } catch {
+        e => { std.sys.Stdio.eprintln("entities: $e"); 1 },
+    }
+}
+
+fn read_text(args: Args) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !args.text.is_empty() { return std.text.join(args.text, " ") }
+    std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of())
+}
+
+/// The language of `text`, then a line for each name in it.
+fn describe(text: str) -> str needs { macml.Client } fails { macml.Error } {
+    let language = macml.nl.detect_language(text)?
+    let out = "language: ${language.tag} (${std.text.fmt_f64_fixed(language.confidence, 2)})\n"
+    for entity in macml.nl.entities(text, .Some(language.tag.clone()))? {
+        let kind = match entity.kind {
+            .Person => "person",
+            .Place => "place",
+            .Organization => "organization",
+        }
+        std.text.push_pad_end(mut out, kind, 12, std.text.Char(32))
+        out.push(" ${entity.text}\n")
+    }
+    out
+}

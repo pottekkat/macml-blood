@@ -1,0 +1,192 @@
+namespace macml.speech
+
+const EN: str = "macml/speech/testdata/en.m4a"
+const EN_TEXT: str = "The quick brown fox jumps over the lazy dog. It is a sunny day in the park."
+
+/// Whether `locale` can be transcribed on this Mac. A test that needs a model returns early
+/// without it.
+fn is_installed(locale: str) -> bool needs { macml.Client, std.sys.Stdio } fails { macml.Error } {
+    let status = status(.Some(locale.clone()))?
+    if status == .Installed { return true }
+    std.sys.Stdio.eprintln("skipped: the $locale speech model is $status")
+    false
+}
+
+/// A 16 kHz mono WAV file with `seconds` of silence.
+fn silent_wav(seconds: u32) -> Vec<u8> {
+    let rate: u32 = 16_000
+    let len = rate * 2 * seconds
+    let wav: Vec<u8> = []
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + len)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(rate)
+    wav.push_u32_le(rate * 2)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(len)
+    for _ in 0..len { wav.push(0) }
+    wav
+}
+
+@tag("live")
+test "transcribe returns text with timed words" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !is_installed("en-US")? { return }
+            let transcript = transcribe(EN, .Some("en-US"))?
+            assert transcript.text == EN_TEXT
+            assert transcript.locale == "en-US"
+            let words: Vec<str> = []
+            let previous = std.time.nanos(0)
+            for segment in transcript.segments {
+                assert segment.start <= segment.end
+                for word in segment.words {
+                    assert previous <= word.start && word.start <= word.end
+                    assert segment.start <= word.start && word.end <= segment.end
+                    assert word.confidence > 0.0 && word.confidence <= 1.0
+                    previous = word.end
+                    words.push(word.text.clone())
+                }
+            }
+            assert std.text.join(words, " ") == EN_TEXT
+            assert previous >= std.time.seconds(4) && previous <= std.time.seconds(5)
+        }
+    }
+}
+
+@tag("live")
+test "a tag without a region picks a locale" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !is_installed("fr")? { return }
+            let transcript = transcribe("macml/speech/testdata/fr.m4a", .Some("fr"))?
+            assert transcript.text.contains("café")
+            assert transcript.locale.starts_with("fr-")
+        }
+    }
+}
+
+@tag("live")
+test "silence and empty audio have no text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !is_installed("en-US")? { return }
+            for seconds in [2u32, 0u32] {
+                let path = dir.join("silence.wav")?
+                std.sys.Fs.write(path, silent_wav(seconds))?
+                let transcript = transcribe(path, .Some("en-US"))?
+                assert transcript.text == ""
+                assert transcript.segments.is_empty()
+            }
+        }
+    }
+}
+
+@tag("live")
+test "audio and locales that Speech can't use are invalid" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert (try transcribe(EN, .Some("xx"))) is .Err(.InvalidInput { .. })
+            assert (try install(.Some("xx"))) is .Err(.InvalidInput { .. })
+            if !is_installed("en-US")? { return }
+            assert (try transcribe("macml/speech/testdata/missing.m4a", .Some("en-US"))) is .Err(.InvalidInput { .. })
+            assert (try transcribe("speech/speech_tests.blood", .Some("en-US"))) is .Err(.InvalidInput { .. })
+        }
+    }
+}
+
+@tag("live")
+test "transcribe needs an installed model" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            for locale in locales()? {
+                if status(.Some(locale.clone()))? != .Supported { continue }
+                assert (try transcribe(EN, .Some(locale.clone()))) is .Err(.Unavailable { .. })
+                return
+            }
+            std.sys.Stdio.eprintln("skipped: every supported speech model is installed")
+        }
+    }
+}
+
+@tag("live")
+test "transcriptions run at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !is_installed("en-US")? { return }
+            let numbers: Vec<u64> = [n for n in 0..4]
+            let texts = std.tasks.par_map(numbers, { _ =>
+                try { transcribe(EN, .Some("en-US"))?.text } catch { e => "$e" }
+            })
+            assert texts.all({ text => text == EN_TEXT })
+        }
+    }
+}
+
+@tag("live")
+test "status knows supported locales" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert status(.Some("xx"))? == .Unsupported
+            assert status(.Some("en-US"))? != .Unsupported
+            // The answer depends on the Mac, but there is always one.
+            let _ = status(.None)?
+        }
+    }
+}
+
+@tag("live")
+test "installing an installed model does nothing" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !is_installed("en-US")? { return }
+            install(.Some("en-US"))?
+        }
+    }
+}
+
+@tag("live")
+test "locales lists sorted tags" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let found = locales()?
+            for want in ["en-US", "fr-FR", "ja-JP"] { assert found.contains(want) }
+            let sorted = found.clone()
+            sorted.sort()
+            assert found == sorted
+        }
+    }
+}
+
+test "an empty path is invalid" {
+    provide { macml.Client.Fixed("{}"), std.sys.MemFs } {
+        assert (try transcribe("", .None)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "seconds are rounded to nanoseconds" {
+    assert seconds(1.1).ns == 1_100_000_000
+    assert seconds(0.0).ns == 0
+}
+
+test "each status has a name" {
+    let names: Vec<(str, Status)> = [
+        ("unsupported", .Unsupported),
+        ("supported", .Supported),
+        ("downloading", .Downloading),
+        ("installed", .Installed),
+    ]
+    for (name, want) in names {
+        provide { macml.Client.Fixed("{\"status\":\"$name\"}") } { assert status(.None)? == want }
+    }
+    provide { macml.Client.Fixed("{\"status\":\"lost\"}") } {
+        assert (try status(.None)) is .Err(.Helper { .. })
+    }
+}

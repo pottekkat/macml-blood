@@ -1,0 +1,174 @@
+/// Text recognition in images, with Apple's Vision framework.
+///
+/// Recognition runs on the device. The first [[Level.Accurate]] request after installing a new
+/// version of macml can take 15 to 40 seconds while macOS compiles the model for the Neural
+/// Engine. Later requests take a fraction of a second.
+namespace macml.vision
+
+/// Trades recognition speed for accuracy.
+@derive(std.Eq, std.Show, Copy)
+pub enum Level {
+    /// Uses a neural network that handles more fonts, layouts and languages.
+    Accurate,
+
+    /// Uses character detection, which is faster but less accurate.
+    Fast,
+}
+
+/// How to recognize text. `TextOptions {}` is right for most images.
+@derive(std.Eq, std.Show)
+pub struct TextOptions {
+    /// The languages to recognize as BCP 47 tags, such as `en-US` or `zh-Hant`, in order of
+    /// priority. If there are none, Vision detects the language. [[text_languages]] lists the
+    /// supported ones.
+    pub languages: Vec<str> = [],
+
+    pub level: Level = .Accurate,
+
+    /// Whether a language model fixes the recognized words. Turn it off for codes, serial numbers
+    /// and other text that is not words.
+    pub language_correction: bool = true,
+
+    /// Words that language correction should prefer, such as product names.
+    pub custom_words: Vec<str> = [],
+
+    /// The height of the smallest text to recognize, as a fraction of the image height. Zero uses
+    /// Vision's default of 1/32. Smaller values find smaller text but are slower.
+    pub min_text_height: f64 = 0.0,
+}
+
+/// The text found in an image.
+@derive(std.Eq, std.Show)
+pub struct TextResult {
+    /// The size of the image in pixels, after applying its EXIF orientation.
+    pub width: u32,
+    pub height: u32,
+
+    /// The lines in the order Vision returns them, which is usually reading order.
+    pub lines: Vec<TextLine>,
+}
+
+/// A line of recognized text.
+@derive(std.Eq, std.Show)
+pub struct TextLine {
+    pub text: str,
+
+    /// Between 0 and 1. [[Level.Fast]] reports only coarse values, such as 0.5.
+    pub confidence: f64,
+    pub bounds: Bounds,
+}
+
+/// A box in pixels, with the origin at the top left of the upright image. A line at the edge can
+/// start slightly outside the image.
+@derive(std.Eq, std.Show, Copy)
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+@derive(std.Json)
+priv struct ImageSource {
+    @std.Json(omit_empty: true) path: Option<str> = .None,
+
+    /// Base64.
+    @std.Json(omit_empty: true) data: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RecognizeParams {
+    image: ImageSource,
+    @std.Json(omit_empty: true) languages: Vec<str>,
+    level: str,
+    @std.Json(rename: "languageCorrection") language_correction: bool,
+    @std.Json(rename: "customWords", omit_empty: true) custom_words: Vec<str>,
+    @std.Json(rename: "minTextHeight", omit_empty: true) min_text_height: Option<f64>,
+}
+
+@derive(std.Json)
+priv struct RecognizeAnswer {
+    width: u32,
+    height: u32,
+    lines: Vec<LineAnswer>,
+}
+
+@derive(std.Json)
+priv struct LineAnswer {
+    text: str,
+    confidence: f64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+@derive(std.Json)
+priv struct LanguagesParams {
+    level: str,
+}
+
+@derive(std.Json)
+priv struct LanguagesAnswer {
+    languages: Vec<str>,
+}
+
+priv const RECOGNIZE: str = "vision.recognizeText"
+
+/// Finds text in the image file at `path`. It reads the image formats that macOS can decode, such
+/// as PNG, JPEG, HEIC, TIFF and WebP, but not PDF.
+pub fn recognize_text(path: str, options: TextOptions) -> TextResult needs { macml.Client, std.sys.Fs } fails { macml.Error } {
+    recognize(ImageSource { path: .Some(macml.absolute_path(RECOGNIZE, path)?) }, options)?
+}
+
+/// Like [[recognize_text]], but takes the contents of an image file.
+pub fn recognize_text_bytes(image: [u8], options: TextOptions) -> TextResult needs { macml.Client } fails { macml.Error } {
+    if image.is_empty() { fail macml.invalid(RECOGNIZE, "empty image") }
+    recognize(ImageSource { data: .Some(std.enc.base64_str(image, .Standard)) }, options)?
+}
+
+priv fn recognize(image: ImageSource, options: TextOptions) -> TextResult needs { macml.Client } fails { macml.Error } {
+    let height = options.min_text_height
+    // Written so that NaN is refused too.
+    if !(height >= 0.0 && height <= 1.0) {
+        fail macml.invalid(RECOGNIZE, "min_text_height $height is not between 0 and 1")
+    }
+    let answer = macml.request<RecognizeParams, RecognizeAnswer>(RECOGNIZE, RecognizeParams {
+        image: image.clone(),
+        languages: options.languages.clone(),
+        level: options.level.wire_name(),
+        language_correction: options.language_correction,
+        custom_words: options.custom_words.clone(),
+        min_text_height: if height == 0.0 { .None } else { .Some(height) },
+    })?
+    TextResult {
+        width: answer.width,
+        height: answer.height,
+        lines: [
+            TextLine {
+                text: line.text.clone(),
+                confidence: line.confidence,
+                bounds: Bounds { x: line.x, y: line.y, width: line.width, height: line.height },
+            }
+            for line in answer.lines
+        ],
+    }
+}
+
+/// The languages that text recognition supports at `level`, as sorted BCP 47 tags.
+pub fn text_languages(level: Level) -> Vec<str> needs { macml.Client } fails { macml.Error } {
+    let answer = macml.request<LanguagesParams, LanguagesAnswer>(
+        "vision.textLanguages",
+        LanguagesParams { level: level.wire_name() },
+    )?
+    let LanguagesAnswer { languages } = move answer
+    languages.sort()
+    languages
+}
+
+priv fn Level.wire_name(level: Level) -> str {
+    match level {
+        .Accurate => "accurate",
+        .Fast => "fast",
+    }
+}

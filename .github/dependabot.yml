@@ -7,10 +7,3 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-  - package-ecosystem: gomod
-    directory: /tools
-    schedule:
-      interval: monthly
-    groups:
-      tools:
-        patterns: ["*"]

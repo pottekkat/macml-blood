@@ -1,0 +1,90 @@
+/// Prints the speech in an audio file with timestamps, and can translate it.
+///
+/// ```sh
+/// blood run transcribe.main -- --locale fr-FR --to en interview.m4a
+/// ```
+namespace transcribe
+
+/// Prints the speech in an audio file with timestamps
+@derive(cli.Command)
+pub struct Args {
+    /// The spoken language as a BCP 47 tag; the system language if not given
+    @cli.Command(last_wins: true, value_name: "TAG")
+    pub locale: Option<str>,
+
+    /// Translate the transcript into this language
+    @cli.Command(last_wins: true, value_name: "TAG")
+    pub to: Option<str>,
+
+    /// The audio file
+    @cli.Command(positional: true)
+    pub audio: str,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli.run<Args>({ args => run(args) })
+}
+
+fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let captions = try {
+        provide { macml.Client.Live(macml.Config.from_env()) } { caption(args)? }
+    } catch {
+        e => { std.sys.Stdio.eprintln("transcribe: $e"); return 1 },
+    }
+    try {
+        std.sys.Stdio.write_out(captions)?
+        0
+    } catch {
+        e => { std.sys.Stdio.eprintln("transcribe: $e"); 1 },
+    }
+}
+
+/// A line for each segment of the transcript, with its start and end.
+fn caption(args: Args) -> str needs { macml.Client, std.sys.Fs, std.sys.Stdio } fails { macml.Error } {
+    let transcript = transcribe(args.audio, args.locale)?
+    let texts = [segment.text.clone() for segment in transcript.segments]
+    if args.to is .Some(target) && !texts.is_empty() {
+        let source = Option.Some(transcript.locale.clone())
+        let translations = macml.translate.translate_all(texts, source, target, macml.translate.Options {})?
+        texts = [translation.text.clone() for translation in translations]
+    }
+    let out = ""
+    for i in 0..texts.len() {
+        let segment = transcript.segments[i]
+        out.push("[${timestamp(segment.start)} - ${timestamp(segment.end)}] ${texts[i]}\n")
+    }
+    out
+}
+
+/// Transcribes the file, installing the speech model of its language first if it is missing.
+fn transcribe(path: str, locale: Option<str>) -> macml.speech.Transcript
+    needs { macml.Client, std.sys.Fs, std.sys.Stdio }
+    fails { macml.Error }
+{
+    try { macml.speech.transcribe(path, locale)? } catch {
+        macml.Error.Unavailable { .. } => {
+            let name = locale.clone() ?? "the system language"
+            std.sys.Stdio.eprintln("transcribe: installing the speech model for $name")
+            macml.speech.install(locale)?
+            macml.speech.transcribe(path, locale)?
+        },
+        e => fail e,
+    }
+}
+
+/// `at` rounded to a tenth of a second, such as `1:02.5`.
+fn timestamp(at: std.time.Duration) -> str {
+    let tenths = (at.ns + 50_000_000) / 100_000_000
+    let seconds = tenths / 10
+    let out = "${seconds / 60}:"
+    if seconds % 60 < 10 { out.push("0") }
+    out.push("${seconds % 60}.${tenths % 10}")
+    out
+}
+
+test "timestamps have minutes, seconds and tenths" {
+    assert timestamp(std.time.millis(0)) == "0:00.0"
+    assert timestamp(std.time.millis(249)) == "0:00.2"
+    assert timestamp(std.time.millis(59_950)) == "1:00.0"
+    assert timestamp(std.time.millis(754_321)) == "12:34.3"
+}

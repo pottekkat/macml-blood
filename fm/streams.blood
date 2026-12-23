@@ -1,0 +1,142 @@
+namespace macml.fm
+
+/// The responses whose bodies are still open.
+struct Streams {
+    priv cap: http.BodyMintCap,
+    priv next_slot: u32 = 0,
+    priv open: Vec<Stream>,
+}
+
+/// One response. `rest` is what was received but not asked for yet.
+priv linear struct Stream {
+    priv slot: u32,
+    priv http: http.HttpStream,
+    priv rest: Vec<u8> = [],
+}
+
+/// Handles are told apart by their slot, which is never used again, so they all have the same
+/// generation.
+priv const GENERATION: u32 = 1
+
+fn Streams.new() -> Streams { Streams { cap: http.next_client_issuer(), open: Vec.new_linear() } }
+
+fn close_streams(move streams: std.sync.Mutex<Streams>) needs { std.sys.Net, std.sys.Poll } {
+    let Streams { open, .. } = std.sync.Mutex.into_inner(move streams)
+    for s in move open { s.close() }
+}
+
+priv fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
+    let Stream { http: stream, .. } = move s
+    provide { http.TlsNone } { stream.close() }
+}
+
+fn open_stream(streams: std.sync.Mutex<Streams>, socket: Socket, req: http.ClientRequest) -> http.OpenedResponse
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    let stream = socket.send(req, .None)?
+    let (status, headers) = (stream.status(), stream.headers())
+    let (cap, slot): (http.BodyMintCap, u32) = streams.with({ mut all =>
+        let slot = all.next_slot
+        all.next_slot = slot + 1
+        (all.cap, slot)
+    })
+    put_back(streams, Stream { slot, http: move stream })
+    http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, GENERATION))
+}
+
+/// Reads outside the lock, so a slow answer doesn't hold up the others.
+fn read_stream(streams: std.sync.Mutex<Streams>, handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    let cap = streams.with({ mut all => all.cap })
+    let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail wrong_handle() }
+    let stream = take(streams, slot)?
+    let chunk = try stream.next(max_bytes)
+    put_back(streams, move stream)
+    match move chunk {
+        .Ok(chunk) => chunk,
+        .Err(e) => fail e,
+    }
+}
+
+fn close_stream(streams: std.sync.Mutex<Streams>, move handle: http.BodyHandle)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    let cap = streams.with({ mut all => all.cap })
+    let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else { fail wrong_handle() }
+    take(streams, slot)?.close()
+}
+
+priv fn Stream.next(mut s: Stream, max_bytes: u64) -> http.ClientBodyChunk
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    if s.rest.is_empty() && max_bytes > 0 {
+        provide { http.TlsNone } { s.rest = s.http.next_chunk()? ?? [] }
+    }
+    let n = std.num.min<u64>(max_bytes, s.rest.len())
+    let data: Vec<u8> = []
+    data.push_bytes(s.rest.view_of()[0..n])
+    let rest: Vec<u8> = []
+    rest.push_bytes(s.rest.view_of()[n..s.rest.len()])
+    s.rest = rest
+    http.ClientBodyChunk { data, done: s.rest.is_empty() && s.http.is_done() }
+}
+
+priv fn put_back(streams: std.sync.Mutex<Streams>, move stream: Stream) needs { std.sys.Net, std.sys.Poll } {
+    // A closure can't consume what it captures, so the stream moves in a list.
+    let returned: Vec<Stream> = Vec.new_linear()
+    returned.push_linear(move stream)
+    streams.with({ mut all =>
+        for s in move std.mem.replace(mut returned, Vec.new_linear()) { all.open.push_linear(move s) }
+    })
+    // The stream is among the open ones now, so this list is empty.
+    for s in move returned { s.close() }
+}
+
+priv fn take(streams: std.sync.Mutex<Streams>, slot: u32) -> Stream fails { http.ClientError } {
+    let found: Option<Stream> = streams.with({ mut all =>
+        let at: Option<u64> = loop (i: u64 = 0) {
+            if i == all.open.len_linear() { break .None }
+            if all.open[i].slot == slot { break .Some(i) }
+            continue(i + 1)
+        }
+        if at is .Some(i) { (try all.open.remove(i)).ok() } else { .None }
+    })
+    match move found {
+        .Some(stream) => stream,
+        .None => fail wrong_handle(),
+    }
+}
+
+priv fn wrong_handle() -> http.ClientError {
+    http.invalid_body_handle_error(.Get, BASE_URL, "the response is closed or belongs to another http.Client")
+}
+
+/// Sends `req` and reads the whole answer, of at most `max_body_bytes`.
+fn execute(socket: Socket, req: http.ClientRequest, max_body_bytes: u64) -> http.ClientResponse
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError } {
+    let stream = socket.send(req, .Some(max_body_bytes))?
+    provide { http.TlsNone } {
+        defer http.HttpStream.close(move stream)
+        http.ClientResponse {
+            status: stream.status(),
+            headers: stream.headers(),
+            body: stream.read_all_bytes()?,
+            method: req.method,
+            url: req.url.clone(),
+        }
+    }
+}
+
+fn execute_in_turn(socket: Socket, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let room = http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES
+    for req in reqs {
+        let answer = try execute(socket, req, std.num.min<u64>(req.max_response_bytes, room))
+        if answer is .Ok(res) { room -= res.body.len() }
+        out.push(move answer)
+    }
+    out
+}

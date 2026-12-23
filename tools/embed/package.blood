@@ -1,0 +1,6 @@
+/// Writes `macml/helper_image.blood`, which embeds the built helper in macml.
+Package {
+    name: "macml-embed"
+    entry: "macml_embed.main"
+    caps: [.Fs, .Stdio]
+}

@@ -1,0 +1,114 @@
+/// Apple's machine learning frameworks, from Blood.
+///
+/// Each framework has its own namespace: `macml.vision`, `macml.speech`, `macml.nl` and
+/// `macml.translate`. Their functions need one service, [[Client]], which [[Client.Live]]
+/// provides:
+///
+/// ```blood
+/// provide { macml.Client.Live(macml.Config.from_env()) } {
+///     let page = macml.vision.recognize_text("receipt.jpg", macml.vision.TextOptions {})?
+/// }
+/// ```
+///
+/// The layer runs a small helper program that calls the frameworks. The helper is embedded in
+/// this package, so a program that uses macml needs no Xcode or Swift toolchain at build or run
+/// time.
+///
+/// macml supports macOS 26 and later on Apple silicon. On other platforms it compiles, and every
+/// call fails with [[Error.UnsupportedPlatform]].
+namespace macml
+
+/// Which helper program [[Client.Live]] runs. [[Config.from_env]] suits most programs.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    /// The absolute path of a helper to run instead of the embedded one.
+    pub helper_path: Option<str> = .None,
+
+    /// The folder the embedded helper is extracted to. A relative one is resolved when the helper
+    /// starts. It isn't used if there is a `helper_path`.
+    pub cache_dir: Option<str> = .None,
+}
+
+/// The helper at the path in the `MACML_HELPER_PATH` environment variable if that is set,
+/// otherwise the embedded one, extracted to `macml` in [[std.sys.cache_dir]].
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    Config {
+        helper_path: std.sys.Env.var_non_empty("MACML_HELPER_PATH"),
+        cache_dir: std.sys.cache_dir().map({ move base => std.path.join(base, "macml") }),
+    }
+}
+
+/// Why a call failed. `op` is the operation that failed, such as `vision.recognizeText`.
+@derive(std.Eq)
+pub enum Error {
+    /// This is not a Mac with Apple silicon.
+    UnsupportedPlatform,
+
+    /// The input can't be used, such as a missing file or an unknown language.
+    InvalidInput { op: str, message: str },
+
+    /// This Mac can't do what was asked, for example because a language or model isn't installed.
+    Unavailable { op: str, message: str },
+
+    /// An Apple framework failed. `domain` and `code` are those of its `NSError`.
+    Framework { op: str, message: str, domain: str, code: i64 },
+
+    /// The helper program could not be started, exited early or broke its protocol.
+    Helper { op: str, message: str },
+
+    /// The task that made the call was cancelled.
+    Cancelled { op: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push("macml: ")
+        match x {
+            .UnsupportedPlatform => s.push("macOS on Apple silicon is required"),
+            .InvalidInput { op, message } => push_failure(mut s, op, message),
+            .Unavailable { op, message } => push_failure(mut s, op, message),
+            .Framework { op, message, domain, code } => {
+                push_failure(mut s, op, message)
+                s.push(" ($domain $code)")
+            },
+            .Helper { op, message } => push_failure(mut s, op, message),
+            .Cancelled { op } => push_failure(mut s, op, "cancelled"),
+        }
+    }
+}
+
+priv fn push_failure(mut s: str, op: str, message: str) {
+    s.push(op)
+    s.push(": ")
+    s.push(message)
+}
+
+/// A connection to the frameworks. The functions in `macml.vision` and the other namespaces go
+/// through it, so a test can provide its own layer to stand in for them.
+///
+/// It can be shared: calls from several tasks run at the same time.
+pub shareable service Client {
+    /// Runs `method` with `params`, a JSON object, and returns the JSON it answers.
+    fn call(method: str, params: str) -> str fails { Error };
+}
+
+/// Calls `method` with `params` encoded as JSON and decodes its answer.
+fn request<P: std.Json, R: std.Json>(method: str, params: P) -> R needs { Client } fails { Error } {
+    decode_answer<R>(method, Client.call(method, std.json.encode(params))?)?
+}
+
+fn decode_answer<R: std.Json>(method: str, answer: str) -> R fails { Error } {
+    try {
+        std.json.decode<R>(answer)?
+    } catch {
+        std.json.Bad { at, .. } => fail .Helper { op: method.clone(), message: "unexpected result at byte $at" },
+    }
+}
+
+fn invalid(op: str, message: str) -> Error { .InvalidInput { op: op.clone(), message: message.clone() } }
+
+/// `path` as the helper needs it, because the helper has its own working folder.
+fn absolute_path(op: str, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { fail invalid(op, "empty path") }
+    try { std.sys.Fs.resolve(path)? } catch { e => fail invalid(op, "$e") }
+}

@@ -1,0 +1,154 @@
+namespace macml.translate
+
+/// Whether every pair can be translated on this Mac. A test that needs a pair returns early
+/// without it.
+fn are_installed(pairs: [(str, str)]) -> bool needs { macml.Client, std.sys.Stdio } fails { macml.Error } {
+    for (source, target) in pairs {
+        let status = status(source, target, Options {})?
+        if status != .Installed {
+            std.sys.Stdio.eprintln("skipped: translation from $source to $target is $status")
+            return false
+        }
+    }
+    true
+}
+
+@tag("live")
+test "translate keeps the given languages" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !are_installed([("en", "es")])? { return }
+            let result = translate("Where is the station?", .Some("en"), "es", Options {})?
+            assert result.text.contains("estación")
+            assert result.source == "en" && result.target == "es"
+        }
+    }
+}
+
+@tag("live")
+test "translate detects the source language" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !are_installed([("fr", "en")])? { return }
+            let result = translate("Où est la gare ? Je dois prendre le train de midi.", .None, "en", Options {})?
+            assert result.source == "fr"
+            assert result.text.contains("station")
+        }
+    }
+}
+
+@tag("live")
+test "translate_all detects the language of each text" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !are_installed([("fr", "en"), ("de", "en")])? { return }
+            let texts = [
+                "Bonjour, comment allez-vous aujourd'hui ?",
+                "Guten Morgen, wie geht es dir heute?",
+                "This sentence is already in English.",
+                "Merci beaucoup pour votre aide.",
+            ]
+            let results = translate_all(texts, .None, "en", Options {})?
+            assert [r.source.clone() for r in results] == ["fr", "de", "en", "fr"]
+            assert results.all({ r => r.target == "en" })
+            assert results[2].text == texts[2]
+            assert std.text.lower(results[3].text).contains("thank")
+        }
+    }
+}
+
+@tag("live")
+test "text and languages that can't be used are invalid" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let samples: Vec<(str, Option<str>, str)> = [
+                ("Hello", .Some("en"), "ml"),
+                ("Hello", .Some("xx"), "en"),
+                ("Hello", .Some("en"), "xx"),
+                ("12345 67890", .None, "en"),
+            ]
+            for (text, source, target) in samples {
+                assert (try translate(text, source, target, Options {})) is .Err(.InvalidInput { .. })
+            }
+        }
+    }
+}
+
+@tag("live")
+test "the low latency strategy has its own languages" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let options = Options { strategy: .LowLatency }
+            let supported = try languages(options)
+            if supported is .Err(.Unavailable { .. }) {
+                std.sys.Stdio.eprintln("skipped: the low latency strategy needs macOS 26.4")
+                return
+            }
+            assert supported is .Ok(_)
+            if supported is .Ok(tags) { assert tags.contains("de") }
+            let status = status("en", "de", options)?
+            let result = try translate("Good morning", .Some("en"), "de", options)
+            match status {
+                .Installed => assert result is .Ok(_),
+                .Supported => assert result is .Err(.Unavailable { .. }),
+                .Unsupported => assert status != .Unsupported,
+            }
+        }
+    }
+}
+
+@tag("live")
+test "translations run at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            if !are_installed([("en", "ja")])? { return }
+            let numbers: Vec<u64> = [n for n in 0..8]
+            let results = std.tasks.par_map(numbers, { _ => try translate("Good night", .Some("en"), "ja", Options {}) })
+            for result in results {
+                assert result is .Ok(_)
+                if result is .Ok(t) { assert t.text != "" && t.text != "Good night" }
+            }
+        }
+    }
+}
+
+@tag("live")
+test "status checks a pair" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            assert status("en", "ml", Options {})? == .Unsupported
+            assert status("en", "en", Options {})? == .Unsupported
+            assert status("xx", "en", Options {})? == .Unsupported
+            assert status("en", "es", Options {})? != .Unsupported
+        }
+    }
+}
+
+@tag("live")
+test "languages lists sorted tags" {
+    provide { std.sys.Host } {
+        provide { macml.Client.Live(macml.Config.from_env()) } {
+            let found = languages(Options {})?
+            for want in ["en", "es", "ja", "zh"] { assert found.contains(want) }
+            let sorted = found.clone()
+            sorted.sort()
+            assert found == sorted
+        }
+    }
+}
+
+test "input is checked before anything is sent" {
+    provide { macml.Client.Fixed("{}") } {
+        assert translate_all([], .Some("en"), "es", Options {})?.is_empty()
+        assert (try translate("", .Some("en"), "es", Options {})) is .Err(.InvalidInput { .. })
+        assert (try translate("Hello", .Some("en"), "", Options {})) is .Err(.InvalidInput { .. })
+        assert (try status("", "es", Options {})) is .Err(.InvalidInput { .. })
+        assert (try status("en", "", Options {})) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "a missing translation is the helper's fault" {
+    provide { macml.Client.Fixed("{\"translations\":[]}") } {
+        assert (try translate("Hello", .Some("en"), "es", Options {})) is .Err(.Helper { .. })
+    }
+}

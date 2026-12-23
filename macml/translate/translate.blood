@@ -1,0 +1,159 @@
+/// Offline translation, with Apple's Translation framework.
+///
+/// Translation runs on the device, but only between languages that are downloaded. Download them
+/// in System Settings > General > Language & Region > Translation Languages. [[status]] checks a
+/// pair of languages. Languages are BCP 47 tags such as `en`, `fr-CA` or `zh-Hant`.
+namespace macml.translate
+
+/// Chooses between translation quality and speed.
+@derive(std.Eq, std.Show, Copy)
+pub enum Strategy {
+    /// Favors quality and supports the most languages.
+    HighFidelity,
+
+    /// Favors speed. It supports fewer languages, which are downloaded separately, and needs
+    /// macOS 26.4 or later.
+    LowLatency,
+}
+
+/// How to translate. `Options {}` is right for most text.
+@derive(std.Eq, std.Show, Copy)
+pub struct Options {
+    pub strategy: Strategy = .HighFidelity,
+}
+
+/// A translated text.
+@derive(std.Eq, std.Show)
+pub struct Translation {
+    pub text: str,
+
+    /// The languages translated from and to.
+    pub source: str,
+    pub target: str,
+}
+
+/// The availability of a pair of languages.
+@derive(std.Eq, std.Show, Copy)
+pub enum Status {
+    /// The pair can't be translated.
+    Unsupported,
+
+    /// The pair can be translated once its languages are downloaded.
+    Supported,
+
+    /// The pair is ready to translate.
+    Installed,
+}
+
+@derive(std.Json)
+priv struct TranslateParams {
+    texts: Vec<str>,
+    @std.Json(omit_empty: true) source: Option<str>,
+    target: str,
+    strategy: str,
+}
+
+@derive(std.Json)
+priv struct TranslateAnswer {
+    translations: Vec<TranslationAnswer>,
+}
+
+@derive(std.Json)
+priv struct TranslationAnswer {
+    text: str,
+    source: str,
+    target: str,
+}
+
+@derive(std.Json)
+priv struct StatusParams {
+    source: str,
+    target: str,
+    strategy: str,
+}
+
+@derive(std.Json)
+priv struct StatusAnswer {
+    status: str,
+}
+
+@derive(std.Json)
+priv struct LanguagesParams {
+    strategy: str,
+}
+
+@derive(std.Json)
+priv struct LanguagesAnswer {
+    languages: Vec<str>,
+}
+
+priv const TRANSLATE: str = "translate.translate"
+priv const STATUS: str = "translate.status"
+
+/// Translates `text` from `source` to `target`. If `source` is `.None`, the language of the text
+/// is detected, and text that is already in the target language is returned unchanged.
+///
+/// It fails with [[macml.Error.Unavailable]] if the languages are not downloaded.
+pub fn translate(text: str, source: Option<str>, target: str, options: Options) -> Translation needs { macml.Client } fails { macml.Error } {
+    let translations = translate_all([text.clone()], source, target, options)?
+    translations[0].clone()
+}
+
+/// Like [[translate]], but translates several texts in one request, which is faster than one at a
+/// time. The results are in the order of `texts`. If `source` is `.None`, the language of each
+/// text is detected separately.
+pub fn translate_all(texts: [str], source: Option<str>, target: str, options: Options) -> Vec<Translation> needs { macml.Client } fails { macml.Error } {
+    if target.is_empty() { fail macml.invalid(TRANSLATE, "empty target language") }
+    if texts.is_empty() { return [] }
+    for i in 0..texts.len() {
+        if texts[i].is_empty() { fail macml.invalid(TRANSLATE, "text $i is empty") }
+    }
+    let answer = macml.request<TranslateParams, TranslateAnswer>(TRANSLATE, TranslateParams {
+        texts: [text.clone() for text in texts],
+        source: source.clone(),
+        target: target.clone(),
+        strategy: options.strategy.wire_name(),
+    })?
+    let got = answer.translations.len()
+    if got != texts.len() {
+        fail .Helper { op: TRANSLATE, message: "got $got translations for ${texts.len()} texts" }
+    }
+    [
+        Translation { text: t.text.clone(), source: t.source.clone(), target: t.target.clone() }
+        for t in answer.translations
+    ]
+}
+
+/// Whether text can be translated from `source` to `target`.
+pub fn status(source: str, target: str, options: Options) -> Status needs { macml.Client } fails { macml.Error } {
+    if source.is_empty() || target.is_empty() { fail macml.invalid(STATUS, "empty language") }
+    let answer = macml.request<StatusParams, StatusAnswer>(STATUS, StatusParams {
+        source: source.clone(),
+        target: target.clone(),
+        strategy: options.strategy.wire_name(),
+    })?
+    match answer.status {
+        "installed" => .Installed,
+        "supported" => .Supported,
+        "unsupported" => .Unsupported,
+        other => fail .Helper { op: STATUS, message: "unknown status $other" },
+    }
+}
+
+/// The languages that translation supports. Not every pair of them can be translated, which
+/// [[status]] checks.
+pub fn languages(options: Options) -> Vec<str> needs { macml.Client } fails { macml.Error } {
+    let answer = macml.request<LanguagesParams, LanguagesAnswer>(
+        "translate.languages",
+        LanguagesParams { strategy: options.strategy.wire_name() },
+    )?
+    let LanguagesAnswer { languages } = move answer
+    languages
+}
+
+priv fn Strategy.wire_name(strategy: Strategy) -> str {
+    match strategy {
+        .HighFidelity => "highFidelity",
+        .LowLatency => "lowLatency",
+    }
+}

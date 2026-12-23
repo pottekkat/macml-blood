@@ -1,0 +1,149 @@
+/// Text analysis with Apple's Natural Language framework: detecting languages, finding the names
+/// of people, places and organizations, and splitting text into words, sentences and paragraphs.
+namespace macml.nl
+
+/// A detected language.
+@derive(std.Eq, std.Show)
+pub struct Language {
+    /// A BCP 47 tag such as `en` or `zh-Hant`.
+    pub tag: str,
+
+    /// Between 0 and 1.
+    pub confidence: f64,
+}
+
+/// The kind of a named entity.
+@derive(std.Eq, std.Show, Copy)
+pub enum EntityKind { Person, Place, Organization }
+
+/// The name of a person, place or organization in a text.
+@derive(std.Eq, std.Show)
+pub struct Entity {
+    pub text: str,
+    pub kind: EntityKind,
+
+    /// Byte offsets into the text that was searched.
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A unit of text for [[tokenize]].
+@derive(std.Eq, std.Show, Copy)
+pub enum Unit { Word, Sentence, Paragraph }
+
+/// A word, sentence or paragraph in a text, without the whitespace around it.
+@derive(std.Eq, std.Show)
+pub struct Token {
+    pub text: str,
+
+    /// Byte offsets into the text that was split.
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(std.Json)
+priv struct DetectParams {
+    text: str,
+    max: u32,
+}
+
+@derive(std.Json)
+priv struct DetectAnswer {
+    languages: Vec<LanguageAnswer>,
+}
+
+@derive(std.Json)
+priv struct LanguageAnswer {
+    language: str,
+    confidence: f64,
+}
+
+@derive(std.Json)
+priv struct EntitiesParams {
+    text: str,
+    @std.Json(omit_empty: true) language: Option<str>,
+}
+
+@derive(std.Json)
+priv struct TokenizeParams {
+    text: str,
+    unit: str,
+}
+
+@derive(std.Json)
+priv struct SpansAnswer {
+    spans: Vec<Span>,
+}
+
+@derive(std.Json)
+priv struct Span {
+    text: str,
+    start: u64,
+    end: u64,
+    kind: Option<str> = .None,
+}
+
+priv const DETECT: str = "nl.detectLanguages"
+priv const ENTITIES: str = "nl.entities"
+
+/// The most likely language of `text`. It fails with [[macml.Error.InvalidInput]] if the language
+/// can't be detected, as with text that is only digits.
+pub fn detect_language(text: str) -> Language needs { macml.Client } fails { macml.Error } {
+    let languages = language_hypotheses(text, 1)?
+    if languages.is_empty() { fail macml.invalid(DETECT, "cannot detect the language of the text") }
+    languages[0].clone()
+}
+
+/// Up to `max` languages that `text` might be in, most likely first. There are none if the
+/// language can't be detected.
+pub fn language_hypotheses(text: str, max: u32) -> Vec<Language> needs { macml.Client } fails { macml.Error } {
+    if max == 0 { fail macml.invalid(DETECT, "max is 0, want at least 1") }
+    let answer = macml.request<DetectParams, DetectAnswer>(DETECT, DetectParams { text: text.clone(), max })?
+    [Language { tag: l.language.clone(), confidence: l.confidence } for l in answer.languages]
+}
+
+/// Finds the names of people, places and organizations in `text`. `language` is a BCP 47 tag, and
+/// `.None` detects it.
+///
+/// This works in English, French, German, Italian, Portuguese, Russian, Spanish and Turkish, and
+/// fails with [[macml.Error.Unavailable]] for other languages. The first call for a language may
+/// download its model, which can take a minute.
+pub fn entities(text: str, language: Option<str>) -> Vec<Entity> needs { macml.Client } fails { macml.Error } {
+    if text.is_empty() { return [] }
+    let answer = macml.request<EntitiesParams, SpansAnswer>(
+        ENTITIES,
+        EntitiesParams { text: text.clone(), language: language.clone() },
+    )?
+    [
+        Entity { text: s.text.clone(), kind: entity_kind(s.kind)?, start: s.start, end: s.end }
+        for s in answer.spans
+    ]
+}
+
+priv fn entity_kind(name: Option<str>) -> EntityKind fails { macml.Error } {
+    match name {
+        .Some("person") => .Person,
+        .Some("place") => .Place,
+        .Some("organization") => .Organization,
+        .Some(other) => fail .Helper { op: ENTITIES, message: "unknown entity kind $other" },
+        .None => fail .Helper { op: ENTITIES, message: "an entity has no kind" },
+    }
+}
+
+/// Splits `text` into words, sentences or paragraphs. Words leave out punctuation.
+pub fn tokenize(text: str, unit: Unit) -> Vec<Token> needs { macml.Client } fails { macml.Error } {
+    if text.is_empty() { return [] }
+    let answer = macml.request<TokenizeParams, SpansAnswer>(
+        "nl.tokenize",
+        TokenizeParams { text: text.clone(), unit: unit.wire_name() },
+    )?
+    [Token { text: s.text.clone(), start: s.start, end: s.end } for s in answer.spans]
+}
+
+priv fn Unit.wire_name(unit: Unit) -> str {
+    match unit {
+        .Word => "word",
+        .Sentence => "sentence",
+        .Paragraph => "paragraph",
+    }
+}
