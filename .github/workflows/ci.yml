@@ -31,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
       # Installs the toolchain that workspace.blood names.
-      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      - uses: anomalyco/blood/.github/actions/setup-blood@0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
       - run: blood pkg fetch
       - run: make typecheck lint
       - run: blood test --skip-tag live

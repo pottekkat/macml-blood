@@ -21,6 +21,7 @@ test "extract_helper writes a private, executable helper" {
         assert permissions(path)? == 0o500
         assert permissions(cache)? == 0o700
         assert permissions(helper_dir(cache))? == 0o700
+        // If this fails, run `make embed`.
         assert std.sys.Fs.read(path)? == std.sys.Fs.read("helper/macml-helper")?
         assert names_in(helper_dir(cache))? == ["macml-helper"]
     }

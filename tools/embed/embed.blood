@@ -37,10 +37,3 @@ test "an image holds the length, hash and compressed bytes" {
     // The magic number that starts every Zstandard frame.
     assert text.contains("= b\"\\x28\\xb5\\x2f\\xfd")
 }
-
-test "macml embeds the helper in this repository" {
-    provide { std.sys.Host } {
-        // If this fails, run `make embed`.
-        assert std.sys.Fs.read(IMAGE)? == std.bytes.of_str(render(std.sys.Fs.read(HELPER)?))
-    }
-}

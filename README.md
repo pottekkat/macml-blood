@@ -21,7 +21,7 @@ provide { macml.Client.Live(macml.Config.from_env()) } {
 Prerequisites:
 
 - macOS 26 or later on Apple silicon
-- Blood 0.0.19
+- Blood 0.0.22
 - For `macml.fm`, macOS 27 with Apple Intelligence turned on, and the Foundation Models terms accepted with `sudo fm license`
 
 To add macml to your package, run:
