@@ -1,6 +1,7 @@
 # macml-blood
 
 [![CI](https://github.com/pottekkat/macml-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/pottekkat/macml-blood/actions/workflows/ci.yml)
+[![BloodPkg](https://bloodpkg.org/badge/pottekkat/macml-blood.svg)](https://bloodpkg.org/pkg/pottekkat/macml-blood/)
 
 macml lets you use the machine learning frameworks built into macOS from [Blood](https://blood-lang.org): Vision, Translation, Speech, Natural Language and Foundation Models. It is a port of [macml for Go](https://github.com/pottekkat/macml).
 
